@@ -3,3 +3,4 @@ keystore-password.txt
 *.keystore
 *.apk
 build/
+assets/

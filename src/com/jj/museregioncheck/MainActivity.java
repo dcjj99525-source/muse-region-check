@@ -1909,6 +1909,18 @@ public class MainActivity extends Activity {
                     ? "🟡 ASN 锁定:已偏离 " + r.lockAsns + "→" + r.asn + "\n"
                     : "🟢 ASN 锁定:一致(" + r.lockAsns + ")\n");
         }
+        // v19 离线情报
+        sb.append(r.torListHit
+                ? "🟡 Tor 名单:出口命中官方出口名单(拦截)\n"
+                : "🟢 Tor 名单:未命中\n");
+        sb.append(r.riskBlock
+                ? "🟡 离线分类:" + r.offlineCategory
+                        + "且未锁定 ASN(拦截)\n"
+                : r.offlineCategory.length() > 0
+                        ? "🟢 离线分类:" + r.offlineCategory + "\n"
+                        : "🟡 离线分类:无数据\n");
+        sb.append("离线情报:").append(OfflineIntel.statusText(this))
+                .append("\n");
         // 时区
         sb.append(r.tzMismatch ? "🟡 时区:设备 " : "🟢 时区:设备 ")
                 .append(r.deviceTimezone)

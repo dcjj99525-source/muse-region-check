@@ -160,6 +160,14 @@ public final class RegionChecker {
         public boolean asnLockDeviation = false;
         public boolean prevAsnLockDev = false;
         public boolean torSuspect = false;
+        // v19 离线情报(OpenASN 分类 + Tor 官方名单)
+        public int offlineCode = -1;
+        public String offlineCategory = "";
+        public boolean offlineRisky = false;
+        public boolean offlineUnknown = false;
+        public boolean riskBlock = false;
+        public boolean torListHit = false;
+        public boolean intelMissing = false;
         public String ipv4 = "", ipv6 = "", ipv6Country = "";
         public int museStatus = -1;
         public String museFinalUrl = "";
@@ -213,6 +221,9 @@ public final class RegionChecker {
         public String stateText() {
             if (travelMode && state == STATE_GREEN)
                 return "🟢 差旅模式中，当前出口未见区域拦截，可以打开 Muse 登录";
+            if (torListHit) return "🟡 出口 IP 在 Tor 官方出口名单中，已阻止打开 Muse";
+            if (riskBlock) return "🟡 出口为" + offlineCategory
+                    + "网络且未锁定该 ASN，已阻止打开 Muse";
             if (asnLockDeviation) return "🟡 出口 ASN 已偏离锁定 ASN "
                     + lockAsns + "→" + asn + "，已阻止打开 Muse";
             if (sourcesDisagree) return "🟡 多源出口国家不一致，已阻止打开 Muse";
@@ -1147,9 +1158,71 @@ public final class RegionChecker {
                 }
             }
         }
+        // v19 离线情报:OpenASN ASN 分类 + Tor 官方出口名单(全本地查询)
+        OfflineIntel.maybeUpdate(ctx);
+        r.intelMissing = !OfflineIntel.hasData(ctx);
+        if (r.intelMissing) {
+            r.notes.add("离线 IP 情报无数据,无法确认出口网络类型");
+        }
+        r.torListHit = OfflineIntel.isTorExit(ctx, r.ip)
+                || OfflineIntel.isTorExit(ctx, r.ipv4);
+        if (r.torListHit) {
+            r.torSuspect = true;
+            r.notes.add("出口 IP 命中 Tor 官方出口名单,按黄灯拦截");
+        }
+        long asnNum = 0;
+        try {
+            asnNum = Long.parseLong(r.asn.replace("AS", ""));
+        } catch (Exception ignored) {
+        }
+        r.offlineCode = asnNum > 0
+                ? OfflineIntel.lookupAsn(ctx, asnNum) : -1;
+        if (r.offlineCode >= 0) {
+            r.offlineCategory =
+                    OfflineIntel.categoryName(r.offlineCode);
+            r.offlineRisky = OfflineIntel.isRisky(r.offlineCode);
+            r.offlineUnknown =
+                    !OfflineIntel.isAccess(r.offlineCode)
+                    && !r.offlineRisky;
+            // 冲突取严:在线源说 hosting/proxy 而离线说 ISP,
+            // 或反之,都按风险处理(hostingSuspect 已含在线信号)
+            boolean lockedAsn = r.lockAsns.length() > 0
+                    && ("," + r.lockAsns + ",")
+                            .contains("," + r.asn + ",");
+            if (r.offlineRisky && !lockedAsn && !r.travelMode) {
+                r.riskBlock = true;
+                r.notes.add("离线分类:出口 ASN 为"
+                        + r.offlineCategory
+                        + "网络且未锁定该 ASN,按黄灯拦截"
+                        + "(确认是常用出口后点一键设置锁定 ASN)");
+            } else if (r.offlineRisky && lockedAsn) {
+                r.notes.add("离线分类:" + r.offlineCategory
+                        + "网络,已锁定该 ASN 故放行此项");
+            } else if (r.offlineRisky && r.travelMode) {
+                r.notes.add("差旅模式:出口为" + r.offlineCategory
+                        + "网络(只通知不拦截)");
+            } else if (OfflineIntel.isAccess(r.offlineCode)) {
+                r.notes.add("离线分类:" + r.offlineCategory
+                        + "(未见基础设施信号)");
+            } else {
+                r.notes.add("离线分类:" + r.offlineCategory
+                        + ",非典型接入网"
+                        + (r.strictMode ? ",严格模式拦截" : ",仅提示"));
+            }
+            if (r.hostingSuspect
+                    && OfflineIntel.isAccess(r.offlineCode)) {
+                r.notes.add("在线源与离线分类冲突(在线疑似托管/代理),"
+                        + "按更严格信号处理");
+            }
+        } else if (r.ipOk && asnNum > 0) {
+            r.offlineUnknown = true;
+            r.offlineCategory = "未知";
+            r.notes.add("离线分类:出口 ASN 不在 OpenASN 表中"
+                    + (r.strictMode ? ",严格模式拦截" : ",仅提示"));
+        }
         applyJumpLogic(ctx, r, curCode);
         boolean warnBlock = r.strictMode && (r.hostingSuspect
-                || r.cityDisagree
+                || r.cityDisagree || r.offlineUnknown
                 || (!r.travelMode && (r.tzMismatch || r.simMismatch)));
         if (warnBlock) r.notes.add("严格模式:环境警告按黄灯拦截");
 
@@ -1221,6 +1294,7 @@ public final class RegionChecker {
                 && r.sourceCount >= 2 && consensusVotes >= 2
                 && !sourcesDisagree && !r.asnMismatch
                 && !r.asnLockDeviation && !r.torSuspect
+                && !r.riskBlock && !r.torListHit && !r.intelMissing
                 && !v6Mismatch && !v4Mismatch[0]
                 && !v6GeoFail[0] && !r.jumpHold && !warnBlock
                 && !r.vpnDown && !r.domainBlock && !r.mutationBlock

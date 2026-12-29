@@ -2,6 +2,16 @@
 
 > 纯自用小垃圾，个人自用小工具。功能是区域检测/拦截提醒，无绕过地区限制功能。
 
+## v19 离线 IP 情报（OpenASN + Tor 官方名单）
+
+- 内嵌 OpenASN ASN 分类精简表（120,783 个 ASN，CC0 数据）与 Tor Project 官方 Bulk Exit List 种子（1,348 个出口）；查询全本地，出口 IP 不发给 OpenASN/Tor。后台定期更新（OpenASN 每周、Tor 每 6 小时），下载校验不过保留旧表，无数据黄灯。
+- 出口 ASN 为托管/数据中心、VPN 服务商、bad_asn、CDN 等风险网络且未锁定该 ASN 时黄灯拦截；已锁定常用 ASN 放行此项，差旅模式只通知。ISP/移动运营商为放行信号；企业/教育/政府/未知默认提示，严格模式拦截。在线源与离线分类冲突取更严格信号。
+- 出口 IP 命中 Tor 官方出口名单必黄灯拦截。
+- 注意：OpenASN 是 ASN 级分类，ISP 只代表未见基础设施信号，不是住宅证明；relay 覆盖层不在该表内，未单独判定。
+- 离线数据资产（assets/）不入 GitHub 源码仓，由 tools/make_offline_intel.py 从官方 CSV 生成；应用内可自动更新。
+
+无新增权限，targetSdk 34、minSdk 26、包名与签名配置不变。
+
 ## v18 IP 准确分辨增强
 
 - 出口国家三源共识：ipapi.co、ipwho.is、Cloudflare trace 并行查询；绿灯至少两源成功且全部成功源国家一致，任一冲突或不足两源均黄灯拦截。
