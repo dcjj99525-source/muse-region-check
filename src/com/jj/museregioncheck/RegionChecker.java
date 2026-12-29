@@ -9,6 +9,8 @@ import android.net.ProxyInfo;
 import android.telephony.TelephonyManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
+import android.util.Log;
 
 import org.json.JSONObject;
 
@@ -39,7 +41,7 @@ SIM 国家与出口国家常不同,强制拦截会使应用永远非绿),严格�
  * 任一关键信号异常 → 黄色(拦截);检测到拦截字样 → 红色(拦截)。
  * 状态超过 10 分钟未更新视为过期,按黄色拦截。
  * v7(Grok 联网搜索建议采纳):VPN 隧道状态(TRANSPORT_VPN,可设
- * 「要求 VPN 在线」,断开拦截;默认只提示,兼容路由器侧代理)、
+ * 「要求本检测应用走 VPN」,默认网络未走隧道时拦截;默认只提示)、
  * muse.ai 多域名出口核对(重定向链主机 + Cloudflare cf-ray colo
  * 国家 + 解析 IP 国家粗检)、系统语言一致性、ASN/IP 类型突变告警
  * (与跳变联动加权)、系统代理检测。
@@ -195,7 +197,7 @@ public final class RegionChecker {
             if (lockDeviation) return "🔴 出口国家已偏离锁定国家 "
                     + lockCode + "→" + countryCode + "，已阻止打开 Muse";
             if (state == STATE_RED) return "🔴 当前在不支持区域，已阻止打开 Muse";
-            if (vpnDown) return "🟡 隧道已断开（要求 VPN 在线），已阻止打开 Muse";
+            if (vpnDown) return "🟡 本检测应用未走 VPN（已要求），已阻止打开 Muse";
             if (jumpHold) return "🟡 出口国家频繁跳变，已阻止打开 Muse";
             if (state == STATE_GREEN) return "🟢 当前出口未见区域拦截，可以打开 Muse 登录";
             return "🟡 无法确认区域安全，先别登录";
@@ -231,6 +233,30 @@ public final class RegionChecker {
 
     private static final List<Callback> freshCallbacks =
             new ArrayList<Callback>();
+    private static final String TAG = "RegionChecker";
+    private static final long CHECK_DEADLINE_MS = 16000L;
+    private static final long MAX_NETWORK_BACKOFF_MS = 120000L;
+    private static volatile String appVersion = "unknown";
+    private static int networkFailureCount = 0;
+    private static long networkBackoffUntilMs = 0;
+
+    public static void clearNetworkBackoff() {
+        synchronized (RegionChecker.class) {
+            networkFailureCount = 0;
+            networkBackoffUntilMs = 0;
+        }
+    }
+
+    private static String userAgent() {
+        return "Mozilla/5.0 (Linux; Android) MuseRegionCheck/"
+                + appVersion;
+    }
+
+    private static String validCountryCode(String code) {
+        if (code == null) return "";
+        String c = code.trim().toUpperCase(Locale.US);
+        return c.matches("[A-Z]{2}") ? c : "";
+    }
 
     public static boolean isChecking() {
         synchronized (RegionChecker.class) {
@@ -251,7 +277,9 @@ public final class RegionChecker {
                 if (callback != null) pendingCallbacks.add(callback);
                 return true;
             }
-            if (!force && now - lastAsyncStartMs < 10000) {
+            if (!force && (now - lastAsyncStartMs < 10000
+                    || SystemClock.elapsedRealtime()
+                    < networkBackoffUntilMs)) {
                 return false;
             }
             asyncRunning = true;
@@ -283,29 +311,54 @@ public final class RegionChecker {
     }
 
     private static void startAsync(final Context app) {
-        new Thread(new Runnable() {
+        Thread worker = new Thread(new Runnable() {
             @Override public void run() {
-                Result r = check(app);
+                runAsyncLoop(app);
+            }
+        }, "RegionCheck");
+        try {
+            worker.start();
+        } catch (Throwable error) {
+            handleAsyncFatal(app, error);
+        }
+    }
+
+    /** 异常兜底、状态复位与 fresh 复检统一在一个受控工作线程中。 */
+    private static void runAsyncLoop(Context app) {
+        try {
+            while (true) {
+                Result r;
+                int oldState = prefs(app).getInt(KEY_STATE, STATE_YELLOW);
                 boolean hadState = prefs(app)
                         .getBoolean(KEY_HAS_STATE, false);
-                final int oldState = saveResult(app, r);
-                handleTransition(app, oldState, r, hadState);
-                // v9:红/黄拦截级自动停止目标应用(同一异常期只执行
-                // 一次,变绿重置);差旅锁定偏离/软过期放行结论为绿,
-                // 不会触发。v12 前台加密监测下结论转非绿同样走这里,
-                // 立即弹回+强停,不等下一轮。
-                TargetStopper.onCheckResult(app, r);
-                // v14:红/黄异常期提醒一次引导清理 Muse 缓存
-                // (独立于强停开关;转绿重置标记)
-                CacheGuide.onCheckResult(app, r);
-                RegionCheckService.onExternalResult(r);
-                final List<Callback> cbs;
-                boolean rerun;
+                try {
+                    r = check(app);
+                    oldState = saveResult(app, r);
+                    handleTransition(app, oldState, r, hadState);
+                    TargetStopper.onCheckResult(app, r);
+                    CacheGuide.onCheckResult(app, r);
+                    RegionCheckService.onExternalResult(r);
+                } catch (Throwable error) {
+                    Log.e(TAG, "check pipeline failed", error);
+                    r = failureResult("检测内部异常,已按黄灯处理", error);
+                    try {
+                        oldState = saveResult(app, r);
+                        handleTransition(app, oldState, r, hadState);
+                        TargetStopper.onCheckResult(app, r);
+                        CacheGuide.onCheckResult(app, r);
+                        RegionCheckService.onExternalResult(r);
+                    } catch (Throwable saveError) {
+                        Log.e(TAG, "failed to persist fallback result",
+                                saveError);
+                    }
+                }
+                recordNetworkOutcome(r);
+                final List<Callback> callbacks;
+                final boolean rerun;
                 synchronized (RegionChecker.class) {
-                    cbs = new ArrayList<Callback>(pendingCallbacks);
+                    callbacks = new ArrayList<Callback>(pendingCallbacks);
                     pendingCallbacks.clear();
                     if (!freshCallbacks.isEmpty()) {
-                        // 有打开前复检在排队:立刻再跑一次全新检测
                         pendingCallbacks.addAll(freshCallbacks);
                         freshCallbacks.clear();
                         lastAsyncStartMs = System.currentTimeMillis();
@@ -315,18 +368,77 @@ public final class RegionChecker {
                         rerun = false;
                     }
                 }
-                final Result result = r;
-                new Handler(Looper.getMainLooper()).post(new Runnable() {
-                    @Override public void run() {
-                        for (Callback cb : cbs) {
-                            try { cb.onResult(result, oldState); }
-                            catch (Exception ignored) {}
-                        }
-                    }
-                });
-                if (rerun) startAsync(app);
+                postCallbacks(callbacks, r, oldState);
+                if (!rerun) return;
             }
-        }).start();
+        } catch (Throwable fatal) {
+            handleAsyncFatal(app, fatal);
+        }
+    }
+
+    private static void handleAsyncFatal(Context app, Throwable fatal) {
+        Log.e(TAG, "async worker failed", fatal);
+        final List<Callback> callbacks = new ArrayList<Callback>();
+        synchronized (RegionChecker.class) {
+            asyncRunning = false;
+            callbacks.addAll(pendingCallbacks);
+            pendingCallbacks.clear();
+            callbacks.addAll(freshCallbacks);
+            freshCallbacks.clear();
+        }
+        Result fallback = failureResult("检测未能完成,请重新检测", fatal);
+        int oldState = STATE_YELLOW;
+        try {
+            oldState = saveResult(app, fallback);
+            TargetStopper.onCheckResult(app, fallback);
+            CacheGuide.onCheckResult(app, fallback);
+            RegionCheckService.onExternalResult(fallback);
+        } catch (Throwable ignored) {
+        }
+        postCallbacks(callbacks, fallback, oldState);
+    }
+
+    private static Result failureResult(String message, Throwable error) {
+        Result r = new Result();
+        r.checkedAt = System.currentTimeMillis();
+        r.state = STATE_YELLOW;
+        r.notes.add(message + "("
+                + error.getClass().getSimpleName() + ")");
+        return r;
+    }
+
+    private static void postCallbacks(final List<Callback> callbacks,
+                                      final Result result,
+                                      final int oldState) {
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            @Override public void run() {
+                for (Callback cb : callbacks) {
+                    try {
+                        cb.onResult(result, oldState);
+                    } catch (Throwable callbackError) {
+                        Log.e(TAG, "callback failed", callbackError);
+                    }
+                }
+            }
+        });
+    }
+
+    /** 网络失败后台退避 30/60/120 秒封顶;手动复检/网络恢复可强制发起。 */
+    private static void recordNetworkOutcome(Result r) {
+        synchronized (RegionChecker.class) {
+            boolean networkFailed = !r.hasNetwork || !r.networkValidated
+                    || !r.ipOk || r.museStatus < 0;
+            if (networkFailed) {
+                networkFailureCount = Math.min(3, networkFailureCount + 1);
+                long delay = Math.min(MAX_NETWORK_BACKOFF_MS,
+                        30000L * (1L << (networkFailureCount - 1)));
+                networkBackoffUntilMs = SystemClock.elapsedRealtime()
+                        + delay;
+            } else {
+                networkFailureCount = 0;
+                networkBackoffUntilMs = 0;
+            }
+        }
     }
 
     /** 状态过渡通知:变红高优先级;红/黄恢复绿普通通知。 */
@@ -356,13 +468,13 @@ public final class RegionChecker {
                             + "当前出口未见区域拦截。");
         }
         if (r.vpnDown && !r.prevVpnDown) {
-            Notifications.alert(ctx, "隧道已断开，已阻止打开 Muse",
-                    "当前网络未走 VPN 隧道（已开启「要求 VPN 在线」）。"
-                            + "恢复隧道并重新检测变绿后再打开 Muse，"
-                            + "避免直连出口登录。");
+            Notifications.alert(ctx, "本检测应用未走 VPN，已阻止打开 Muse",
+                    "本检测应用的默认网络未走 VPN 隧道（已开启对应要求）。"
+                            + "这不代表也无法证明 Muse 应用的实际路由；"
+                            + "恢复本应用隧道并重新检测变绿后再打开 Muse。");
         } else if (!r.vpnDown && r.prevVpnDown && r.vpnTransport) {
-            Notifications.info(ctx, "隧道已恢复",
-                    "VPN 隧道已重新连接，正在按出口区域结论放行。");
+            Notifications.info(ctx, "本检测应用 VPN 已恢复",
+                    "本检测应用默认网络已重新走 VPN，正在按出口区域结论放行。");
         }
         if (r.jumpExempt) {
             Notifications.info(ctx, "出口国家变化（已豁免拦截）",
@@ -387,6 +499,12 @@ public final class RegionChecker {
 
     /** 同步检测,须在后台线程调用。各信号并行抓取。 */
     public static Result check(Context ctx) {
+        try {
+            String v = ctx.getPackageManager().getPackageInfo(
+                    ctx.getPackageName(), 0).versionName;
+            if (v != null) appVersion = v;
+        } catch (Exception ignored) {
+        }
         final Result r = new Result();
         r.checkedAt = System.currentTimeMillis();
 
@@ -406,17 +524,8 @@ public final class RegionChecker {
                 r.vpnTransport = caps != null && caps.hasTransport(
                         NetworkCapabilities.TRANSPORT_VPN);
             }
-            // VPN 在线时活动网络通常就是 VPN 网络;再扫全部网络兜底
-            if (cm != null && !r.vpnTransport) {
-                for (Network n : cm.getAllNetworks()) {
-                    NetworkCapabilities c = cm.getNetworkCapabilities(n);
-                    if (c != null && c.hasTransport(
-                            NetworkCapabilities.TRANSPORT_VPN)) {
-                        r.vpnTransport = true;
-                        break;
-                    }
-                }
-            }
+            // 只认当前应用默认网络的 TRANSPORT_VPN。其他 Network 上
+            // 存在 VPN 接口,不代表本应用或 Muse 应用实际经过该隧道。
             // 系统级代理(v7):getDefaultProxy + JVM 代理属性
             if (cm != null) {
                 ProxyInfo pi = cm.getDefaultProxy();
@@ -460,12 +569,13 @@ public final class RegionChecker {
                             fetch("https://ipapi.co/json/", 9000).body);
                     ipA[0] = j.optString("ip", "");
                     r.countryA = j.optString("country_name", "");
-                    r.countryCodeA = j.optString("country_code", "");
+                    r.countryCodeA = validCountryCode(j.optString("country_code", ""));
                     cityA[0] = j.optString("city", "");
                     orgA[0] = j.optString("org", "");
                     asnA[0] = j.optString("asn", "");
                     tzA[0] = j.optString("timezone", "");
-                    okA[0] = ipA[0].length() > 0 && r.countryA.length() > 0;
+                    okA[0] = ipA[0].length() > 0 && r.countryA.length() > 0
+                            && r.countryCodeA.length() == 2;
                     if (!okA[0]) errA[0] = "ipapi.co 返回不完整";
                 } catch (Exception e) {
                     errA[0] = "ipapi.co 失败";
@@ -480,7 +590,7 @@ public final class RegionChecker {
                     if (j.optBoolean("success", false)) {
                         ipB[0] = j.optString("ip", "");
                         r.countryB = j.optString("country", "");
-                        r.countryCodeB = j.optString("country_code", "");
+                        r.countryCodeB = validCountryCode(j.optString("country_code", ""));
                         cityB[0] = j.optString("city", "");
                         JSONObject conn = j.optJSONObject("connection");
                         orgB[0] = conn != null ? conn.optString("isp", "") : "";
@@ -497,7 +607,8 @@ public final class RegionChecker {
                                     || sec.optBoolean("vpn", false)
                                     || sec.optBoolean("tor", false);
                         }
-                        okB[0] = ipB[0].length() > 0 && r.countryB.length() > 0;
+                        okB[0] = ipB[0].length() > 0 && r.countryB.length() > 0
+                                && r.countryCodeB.length() == 2;
                     }
                     if (!okB[0]) errB[0] = "ipwho.is 返回不完整";
                 } catch (Exception e) {
@@ -527,7 +638,7 @@ public final class RegionChecker {
                                 "https://ipwho.is/" + ip, 9000).body);
                         if (j.optBoolean("success", false)) {
                             r.ipv6Country = j.optString("country", "");
-                            v6Code[0] = j.optString("country_code", "");
+                            v6Code[0] = validCountryCode(j.optString("country_code", ""));
                         } else {
                             v6GeoFail[0] = true;
                         }
@@ -613,9 +724,33 @@ public final class RegionChecker {
             }
         });
         Thread[] threads = {tA, tB, tV4, tV6, tMuse, tDns};
+        long deadline = SystemClock.elapsedRealtime() + CHECK_DEADLINE_MS;
         for (Thread t : threads) t.start();
+        boolean timedOut = false;
         for (Thread t : threads) {
-            try { t.join(16000); } catch (InterruptedException ignored) {}
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            try {
+                if (remaining > 0) t.join(remaining);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                timedOut = true;
+                break;
+            }
+            if (t.isAlive()) {
+                timedOut = true;
+                break;
+            }
+        }
+        if (timedOut) {
+            for (Thread t : threads) t.interrupt();
+            // 超时工作线程只能写旧对象,不再与 UI 共享可变结果。
+            Result timeout = new Result();
+            timeout.checkedAt = System.currentTimeMillis();
+            timeout.hasNetwork = r.hasNetwork;
+            timeout.networkValidated = r.networkValidated;
+            timeout.vpnTransport = r.vpnTransport;
+            timeout.notes.add("整体检测超过 16 秒,已按黄灯处理");
+            return timeout;
         }
 
         // 双源汇总
@@ -711,25 +846,36 @@ public final class RegionChecker {
         }
         if (r.dnsChecked && !r.dnsOk) r.notes.add("DNS 解析 muse.ai 失败");
 
-        // IPv4 出口与主出口不一致时,核对 v4 国家
+        // IPv4 出口与主出口不一致时,核对 v4 国家;复核也计入全局时限。
         if (r.ipOk && r.ipv4.length() > 0 && !r.ipv4.equals(r.ip)
                 && !r.ip.contains(":")) {
-            // 主出口是另一个 v4 地址(双栈/多出口),查 v4 国家比对
-            try {
-                JSONObject j = new JSONObject(fetch(
-                        "https://ipwho.is/" + r.ipv4, 9000).body);
-                if (j.optBoolean("success", false)) {
-                    String code = j.optString("country_code", "")
-                            .toUpperCase(Locale.US);
-                    if (code.length() > 0 && r.countryCode.length() > 0
-                            && !code.equals(r.countryCode
-                                    .toUpperCase(Locale.US))) {
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0) {
+                v4Mismatch[0] = true;
+                r.notes.add("IPv4 出口国家复核超时,无法确认一致");
+            } else {
+                try {
+                    JSONObject j = new JSONObject(fetch(
+                            "https://ipwho.is/" + r.ipv4,
+                            (int) Math.min(9000L, remaining)).body);
+                    if (j.optBoolean("success", false)) {
+                        String code = validCountryCode(
+                                j.optString("country_code", ""));
+                        if (code.length() > 0 && r.countryCode.length() > 0
+                                && !code.equals(r.countryCode
+                                        .toUpperCase(Locale.US))) {
+                            v4Mismatch[0] = true;
+                            r.notes.add("IPv4 出口国家与主出口不一致("
+                                    + j.optString("country", "") + ")");
+                        }
+                    } else {
                         v4Mismatch[0] = true;
-                        r.notes.add("IPv4 出口国家与主出口不一致("
-                                + j.optString("country", "") + ")");
+                        r.notes.add("IPv4 出口国家复核失败,无法确认一致");
                     }
+                } catch (Exception error) {
+                    v4Mismatch[0] = true;
+                    r.notes.add("IPv4 出口国家复核失败或超时");
                 }
-            } catch (Exception ignored) {
             }
         }
 
@@ -780,11 +926,14 @@ public final class RegionChecker {
         r.prevVpnDown = p.getBoolean(KEY_VPN_DOWN, false);
         r.vpnDown = r.requireVpn && r.hasNetwork && !r.vpnTransport;
         if (r.vpnDown) {
-            r.notes.add("隧道已断开(要求 VPN 在线,当前直连)");
+            r.notes.add("本检测应用未走 VPN(已要求,当前默认网络直连)");
         } else if (!r.requireVpn && r.vpnBaselineSeen
                 && r.hasNetwork && !r.vpnTransport) {
-            r.notes.add("当前未走 VPN 隧道(平时走 VPN;"
-                    + "路由器侧代理可忽略,可开「要求 VPN」拦截)");
+            r.notes.add("本检测应用当前未走 VPN(平时走 VPN;"
+                    + "路由器侧代理可忽略)");
+        }
+        if (r.requireVpn || r.vpnTransport) {
+            r.notes.add("Muse 应用实际路由无法由本检测单独证明");
         }
         // 系统语言与出口国家常用语言
         Locale loc = Locale.getDefault();
@@ -1119,13 +1268,26 @@ public final class RegionChecker {
             throws Exception {
         String current = urlStr;
         for (int hop = 0; hop <= 5; hop++) {
+            URL hopUrl = new URL(current);
+            String hopHost = hopUrl.getHost() == null ? ""
+                    : hopUrl.getHost().toLowerCase(Locale.US);
+            if (!"https".equalsIgnoreCase(hopUrl.getProtocol())
+                    || !(hopHost.equals("muse.ai")
+                    || hopHost.endsWith(".muse.ai"))) {
+                // 逐跳校验:域外/非 https 不发请求,返回该落点
+                // 由调用方按域外主机黄灯处理。
+                FetchResult blocked = new FetchResult();
+                blocked.status = 302;
+                blocked.finalUrl = current;
+                blocked.body = "";
+                return blocked;
+            }
             HttpURLConnection conn = (HttpURLConnection)
-                    new URL(current).openConnection();
+                    hopUrl.openConnection();
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setInstanceFollowRedirects(false);
-            conn.setRequestProperty("User-Agent",
-                    "Mozilla/5.0 (Linux; Android) MuseRegionCheck/9.0");
+            conn.setRequestProperty("User-Agent", userAgent());
             conn.setRequestProperty("Accept-Language",
                     "zh-CN,zh;q=0.9,en;q=0.8");
             try {
@@ -1178,8 +1340,7 @@ public final class RegionChecker {
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
         conn.setInstanceFollowRedirects(true);
-        conn.setRequestProperty("User-Agent",
-                "Mozilla/5.0 (Linux; Android) MuseRegionCheck/9.0");
+        conn.setRequestProperty("User-Agent", userAgent());
         conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
         FetchResult fr = new FetchResult();
         try {

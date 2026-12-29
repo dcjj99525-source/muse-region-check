@@ -2,6 +2,7 @@ package com.jj.museregioncheck;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.net.Uri;
@@ -15,7 +16,7 @@ import java.util.Locale;
  * 能力边界(如实):无 root 时,任何应用都不能自动清除其他应用的
  * 缓存/数据(系统不允许),本应用只能引导——打开 Muse 的应用
  * 信息页,由用户手动点「存储和缓存 → 清除缓存」。
- * 清缓存不掉登录;「清除存储空间/清除数据」会掉登录,文案明确
+ * 清缓存通常保留登录;「清除存储空间/清除数据」会掉登录,文案明确
  * 警告不要点。
  *
  * 提醒去重:区域结论红/黄(拦截级)且开关开时,同一异常期只发
@@ -99,7 +100,7 @@ public final class CacheGuide {
         return "步骤:在「" + name + "」应用信息页点「存储和缓存」"
                 + "→「清除缓存」。\n"
                 + "⚠️ 不要点「清除存储空间/清除数据」——那会清除"
-                + "登录状态;清缓存不掉登录。\n"
+                + "登录状态;清缓存通常保留登录。\n"
                 + "本应用无 root,无法自动清除其他应用的缓存/数据,"
                 + "只能引导你手动点这一下。";
     }
@@ -175,8 +176,20 @@ public final class CacheGuide {
                     reason + "。未识别到 Muse 应用,请打开本应用"
                             + "点「选择 Muse 应用」手动指定后,"
                             + "再点「🧹 清理 Muse 缓存(引导)」。"
-                            + "清缓存不掉登录,不要点清除数据。");
+                            + "清缓存通常保留登录,不要点清除数据。");
         }
+    }
+
+    /** 服务仅凭已保存结论补查,复用同一异常期的提醒去重标记。 */
+    public static void onMonitoringTick(Context ctx) {
+        Context app = ctx.getApplicationContext();
+        SharedPreferences p = RegionChecker.prefs(app);
+        if (!p.getBoolean(RegionChecker.KEY_HAS_STATE, false)) return;
+        RegionChecker.Result cached = new RegionChecker.Result();
+        cached.state = p.getInt(RegionChecker.KEY_STATE,
+                RegionChecker.STATE_YELLOW);
+        cached.checkedAt = p.getLong(RegionChecker.KEY_LAST_CHECK, 0);
+        onCheckResult(app, cached);
     }
 
     /**

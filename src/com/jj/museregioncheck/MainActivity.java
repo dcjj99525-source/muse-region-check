@@ -35,6 +35,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -64,7 +65,7 @@ public class MainActivity extends Activity {
     private TextView lockView;
     private TextView checklistView;
     private Button strictButton;
-    private Button vpnButton; // v7 要求 VPN 在线开关
+    private Button vpnButton; // 要求本检测应用走 VPN 开关
     private Button travelButton; // v8 差旅模式
     private Button softStaleButton; // v8 软过期
     private Button forceStopButton; // v9 状态异常强停目标
@@ -413,10 +414,10 @@ public class MainActivity extends Activity {
                                 MainActivity.this, on);
                         refreshVpnButton();
                         Toast.makeText(MainActivity.this,
-                                on ? "已开启「要求 VPN 在线」:隧道断开"
-                                        + "将拦截打开 Muse"
-                                        : "已关闭「要求 VPN 在线」:"
-                                        + "未走隧道只提示不拦截"
+                                on ? "已开启「要求本检测应用走 VPN」:本应用未走"
+                                        + "VPN 时将拦截打开 Muse"
+                                        : "已关闭「要求本检测应用走 VPN」:"
+                                        + "本应用未走隧道只提示不拦截"
                                         + "(路由器侧代理选这个)",
                                 Toast.LENGTH_LONG).show();
                         startCheck();
@@ -571,11 +572,11 @@ public class MainActivity extends Activity {
                 + "出错立即关闭 Muse,离开前台恢复 5 分钟一次——加密只在用 "
                 + "Muse 期间,耗电/流量略增。\n"
                 + "HyperOS 补充:关闭「锁屏后清理内存」、允许「后台弹出界面」;"
-                + "JobScheduler 在 HyperOS 成功率约 60-70%、锁屏久了唤醒延迟,"
+                + "JobScheduler 可能延迟或失效、锁屏久了唤醒延迟,"
                 + "常驻前台服务才是保活主力。\n"
                 + "清理 Muse 缓存:本应用无 root,无法自动清除其他应用"
                 + "的缓存/数据,只能引导你去 Muse 应用信息页手动点"
-                + "「存储和缓存 → 清除缓存」;清缓存不掉登录,"
+                + "「存储和缓存 → 清除缓存」;清缓存通常保留登录,"
                 + "「清除存储空间/清除数据」会掉登录,不要点。\n"
                 + "联网全关仅监测:系统不开放读取其他应用联网开关的"
                 + "接口,本应用无法自动知道 Muse 的移动数据/WiFi "
@@ -727,7 +728,7 @@ public class MainActivity extends Activity {
                             + "再来清理缓存。\n"
                             + "本应用无 root,无法自动清除其他应用的"
                             + "缓存/数据,只能引导手动清理;"
-                            + "清缓存不掉登录,清数据会掉登录慎点。")
+                            + "清缓存通常保留登录,清数据会掉登录慎点。")
                     .setPositiveButton("去选择 Muse 应用",
                             new DialogInterface.OnClickListener() {
                                 @Override
@@ -1519,8 +1520,8 @@ public class MainActivity extends Activity {
     private void refreshVpnButton() {
         if (vpnButton == null) return;
         vpnButton.setText(RegionChecker.requireVpn(this)
-                ? "要求 VPN 在线:开（隧道断开拦截）"
-                : "要求 VPN 在线:关（未走隧道只提示）");
+                ? "要求本检测应用走 VPN:开（未走隧道拦截）"
+                : "要求本检测应用走 VPN:关（未走隧道只提示）");
     }
 
     private void refreshStrictButton() {
@@ -1726,7 +1727,7 @@ public class MainActivity extends Activity {
                 + "⬜ 关闭锁屏后清理内存(HyperOS,手动确认)\n"
                 + "⬜ 允许后台弹出界面(HyperOS,手动确认)\n"
                 + "⬜ 无障碍「Muse 区域拦截」:开(保活锚点+拦截)\n"
-                + "注:JobScheduler 在 HyperOS 成功率约 60-70%,"
+                + "注:JobScheduler 可能延迟或失效,"
                 + "锁屏久了唤醒延迟,常驻前台服务是主力");
     }
 
@@ -1847,16 +1848,17 @@ public class MainActivity extends Activity {
                             ? r.countryCode : "未知")
                     .append("\n");
         }
-        // v7 VPN 隧道
+        // 只描述本检测应用默认网络,不推断 Muse 的实际路由。
         if (r.vpnTransport) {
-            sb.append("🟢 VPN 隧道:在线\n");
+            sb.append("🟢 本检测应用 VPN:在线\n");
         } else if (r.vpnDown) {
-            sb.append("🔴 VPN 隧道:已断开(要求在线,已拦截)\n");
+            sb.append("🔴 本检测应用 VPN:未走(已要求,已拦截)\n");
         } else if (r.vpnBaselineSeen) {
-            sb.append("🟡 VPN 隧道:未走隧道(平时走 VPN,只提示)\n");
+            sb.append("🟡 本检测应用 VPN:未走(平时走 VPN,只提示)\n");
         } else {
-            sb.append("🟢 VPN 隧道:未检测到(未要求,路由器代理可忽略)\n");
+            sb.append("🟢 本检测应用 VPN:未检测到(未要求,路由器代理可忽略)\n");
         }
+        sb.append("🟡 Muse 应用路由:无法由本检测单独证明\n");
         // v7 多域名核对
         if (r.domainBlock) {
             sb.append("🔴 muse.ai 落点:与出口不一致(疑似分流)\n");
@@ -1997,9 +1999,10 @@ public class MainActivity extends Activity {
         sb.append("网络验证:").append(!r.hasNetwork ? "无网络"
                 : r.networkValidated ? "已验证" : "未验证(可能需登录门户)")
                 .append("\n");
-        sb.append("VPN 隧道:").append(r.vpnTransport ? "在线"
-                : r.requireVpn ? "已断开(要求在线)" : "未走隧道")
+        sb.append("本检测应用 VPN:").append(r.vpnTransport ? "在线"
+                : r.requireVpn ? "未走(已要求)" : "未走隧道")
                 .append("\n");
+        sb.append("Muse 应用路由:无法由本检测单独证明\n");
         if (r.museColo.length() > 0) {
             sb.append("muse.ai 机房:").append(r.museColo)
                     .append(r.museColoCountry.length() > 0
@@ -2238,19 +2241,19 @@ public class MainActivity extends Activity {
                         ACT_TARGETS)
                 : new CheckItem(1, "拦截目标应用:未选择(点此选择)",
                         ACT_TARGETS));
-        // 15 v7 VPN 隧道
+        // 15 本检测应用 VPN;不据此推断 Muse 应用路由
         if (r.vpnTransport) {
-            items.add(new CheckItem(0, "VPN 隧道:在线", ACT_NONE));
+            items.add(new CheckItem(0, "本检测应用 VPN:在线", ACT_NONE));
         } else if (r.vpnDown) {
             items.add(new CheckItem(2,
-                    "VPN 隧道:已断开(要求在线,已拦截)", ACT_REPAIR));
+                    "本检测应用 VPN:未走(已要求,已拦截)", ACT_REPAIR));
         } else if (r.vpnBaselineSeen) {
             items.add(new CheckItem(1,
-                    "VPN 隧道:未走隧道(平时走 VPN,只提示;"
+                    "本检测应用 VPN:未走(平时走 VPN,只提示;"
                             + "路由器代理可忽略)", ACT_NONE));
         } else {
             items.add(new CheckItem(0,
-                    "VPN 隧道:未检测到(未要求在线)", ACT_NONE));
+                    "本检测应用 VPN:未检测到(未要求)", ACT_NONE));
         }
         // 16 v7 多域名出口一致性
         if (r.domainBlock) {
@@ -2378,7 +2381,7 @@ public class MainActivity extends Activity {
                 ? new CheckItem(0,
                         "异常时提醒清理缓存:开(红/黄提醒一次,引导去"
                                 + "Muse 应用信息页手动清缓存;"
-                                + "无 root 不能自动清,清缓存不掉登录)",
+                                + "无 root 不能自动清,清缓存通常保留登录)",
                         ACT_NONE)
                 : new CheckItem(1,
                         "异常时提醒清理缓存:关(异常时不提醒;"
@@ -2416,7 +2419,7 @@ public class MainActivity extends Activity {
         int green = 0, yellow = 0, red = 0, manual = 0;
         selfCheckList.removeAllViews();
         StringBuilder text = new StringBuilder();
-        text.append("Muse 登录区域确认 v15.0 自检 ")
+        text.append("Muse 登录区域确认 v" + appVersionName() + " 自检 ")
                 .append(new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
                         Locale.CHINA).format(new Date()))
                 .append("\n出口:").append(r.country)
@@ -3018,6 +3021,16 @@ public class MainActivity extends Activity {
         }
     }
 
+    private String appVersionName() {
+        try {
+            String version = getPackageManager().getPackageInfo(
+                    getPackageName(), 0).versionName;
+            return version != null ? version : "unknown";
+        } catch (Exception error) {
+            return "unknown";
+        }
+    }
+
     private String settingsJson() {
         try {
             JSONObject settings = currentSettings();
@@ -3025,8 +3038,7 @@ public class MainActivity extends Activity {
             root.put("app", "MuseRegionCheck");
             root.put("package", getPackageName());
             root.put("schema", 1);
-            root.put("app_version", "15.0");
-            root.put("block_log", RegionChecker.blockLogText(this));
+            root.put("app_version", appVersionName());
             root.put("exported_at", new SimpleDateFormat(
                     "yyyy-MM-dd HH:mm:ss", Locale.CHINA)
                     .format(new Date()));
@@ -3046,11 +3058,11 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("导出设置备份")
                 .setMessage("包含:锁定国家、拦截目标、严格模式、常驻开关、"
-                        + "要求 VPN、打开方式、手动指定 Muse 应用、"
+                        + "要求本检测应用走 VPN、打开方式、手动指定 Muse 应用、"
                         + "打开前实时检查、前台加密监测、"
                         + "息屏自动关闭、异常提醒清缓存、"
                         + "联网全关仅监测及手动标记。"
-                        + "不含任何密钥。")
+                        + "不含拦截日志或任何密钥。")
                 .setPositiveButton("保存为文件",
                         new DialogInterface.OnClickListener() {
                             @Override
@@ -3091,7 +3103,7 @@ public class MainActivity extends Activity {
     private void importSettings() {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.setType("*/*");
+        i.setType("application/json");
         try {
             startActivityForResult(i, REQ_IMPORT_DOC);
         } catch (Exception e) {
@@ -3126,16 +3138,22 @@ public class MainActivity extends Activity {
             try {
                 InputStream in = getContentResolver().openInputStream(uri);
                 if (in == null) throw new Exception("no stream");
-                BufferedReader br = new BufferedReader(
-                        new InputStreamReader(in, "UTF-8"));
-                StringBuilder sb = new StringBuilder();
-                char[] buf = new char[4096];
-                int n;
-                while ((n = br.read(buf)) > 0 && sb.length() < 200000) {
-                    sb.append(buf, 0, n);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try {
+                    byte[] buf = new byte[4096];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > 200000) {
+                            throw new Exception("备份文件过大(上限 200000 字节)");
+                        }
+                        bytes.write(buf, 0, n);
+                    }
+                } finally {
+                    in.close();
                 }
-                br.close();
-                applyImportedSettings(sb.toString());
+                applyImportedSettings(new String(bytes.toByteArray(), "UTF-8"));
             } catch (Exception e) {
                 Toast.makeText(this, "导入失败:" + e.getMessage(),
                         Toast.LENGTH_LONG).show();
@@ -3145,7 +3163,12 @@ public class MainActivity extends Activity {
 
     private void applyImportedSettings(String json) throws Exception {
         JSONObject root = new JSONObject(json);
-        if (!getPackageName().equals(root.optString("package", ""))) {
+        String backupPackage = root.optString("package", "");
+        // 当前 applicationId 为全小写;同时保留跨应用拒绝与
+        // .MuseRegionCheck 等价后缀校验,避免相似后缀的无关包被接受。
+        if (!getPackageName().equals(backupPackage)
+                || !backupPackage.toLowerCase(Locale.US)
+                        .endsWith(".museregioncheck")) {
             throw new Exception("不是本应用的设置备份(package 不符)");
         }
         int schema = root.optInt("schema", 0);
@@ -3171,6 +3194,8 @@ public class MainActivity extends Activity {
                 }
             }
         }
+        // 所有解析与校验完成后、首次修改设置前保存当前快照。
+        saveSnapshot("导入设置前");
         RegionChecker.setSoftStale(this,
                 settings.optBoolean("soft_stale", false));
         refreshSoftStaleButton();

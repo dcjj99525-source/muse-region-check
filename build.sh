@@ -8,7 +8,7 @@ BT=$SDK/build-tools/34.0.0
 JAR=$SDK/platforms/android-34/android.jar
 rm -rf build
 mkdir -p build/res build/classes build/dex
-$BT/aapt2 compile -o build/res res/values/strings.xml res/xml/accessibility_service_config.xml
+$BT/aapt2 compile -o build/res res/values/strings.xml res/xml/accessibility_service_config.xml res/drawable/ic_launcher_background.xml res/drawable/ic_launcher_foreground.xml res/mipmap-anydpi-v26/ic_launcher.xml res/mipmap-anydpi-v26/ic_launcher_round.xml
 $BT/aapt2 link -o build/app-unsigned.apk --manifest AndroidManifest.xml -I $JAR \
   --min-sdk-version 26 --target-sdk-version 34 build/res/*.flat
 javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $JAR -d build/classes \

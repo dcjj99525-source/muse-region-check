@@ -56,7 +56,7 @@ public class RegionCheckService extends Service {
     private final Runnable periodic = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            triggerCheck(true);
+            triggerCheck(false);
             handler.postDelayed(this,
                     fastMode ? FAST_INTERVAL_MS : INTERVAL_MS);
         }
@@ -175,8 +175,9 @@ public class RegionCheckService extends Service {
                 @Override public void onAvailable(Network network) {
                     handler.post(new Runnable() {
                         @Override public void run() {
-                            // v12 加密监测中网络变化立即检测,不防抖
-                            triggerCheck(fastMode);
+                            // 网络恢复:清失败退避并立即重检
+                            RegionChecker.clearNetworkBackoff();
+                            triggerCheck(true);
                         }
                     });
                 }
@@ -301,6 +302,8 @@ public class RegionCheckService extends Service {
     /** 防抖 10 秒(force 除外);全局单飞在 RegionChecker 内合并。 */
     private void triggerCheck(boolean force) {
         if (!running) return;
+        // 去抖/已有检测导致提前返回前,也用已保存结论补查缓存引导。
+        CacheGuide.onMonitoringTick(this);
         if (!userUnlocked()) return; // 等 USER_UNLOCKED 广播再检
         KeepAlive.heartbeat(this, "service");
         long now = System.currentTimeMillis();

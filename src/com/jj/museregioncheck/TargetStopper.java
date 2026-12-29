@@ -2,6 +2,7 @@ package com.jj.museregioncheck;
 
 import android.app.ActivityManager;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Handler;
@@ -9,6 +10,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -35,6 +38,14 @@ import java.util.Set;
 public final class TargetStopper {
 
     private static final long KILL_DELAY_MS = 900;
+    private static final long RETRY_BACKOFF_MS = 300000L;
+    // 同一异常场景每 5 分钟可补停一次(进程复活兜底),转绿重置
+    private static final String KEY_STOP_ATTEMPTED = "stop_attempted_targets";
+    private static final String KEY_STOP_FAILED = "stop_failed_targets";
+    private static final String KEY_STOP_BACKOFF = "stop_backoff_until_ms";
+    private static final String KEY_STOP_ATTEMPTS = "stop_attempt_count";
+    private static final String KEY_STOP_SCENE = "stop_scene_key";
+    private static final String KEY_STOP_STATUS = "last_stop_status";
 
     private TargetStopper() {}
 
@@ -49,9 +60,7 @@ public final class TargetStopper {
                 .apply();
         if (!on) {
             // 关闭后清掉本轮异常的已执行标记,重新开启时可立即执行
-            RegionChecker.prefs(ctx).edit()
-                    .putBoolean(RegionChecker.KEY_FORCE_STOP_DONE, false)
-                    .apply();
+            resetStopTracking(ctx);
         }
     }
 
@@ -74,25 +83,17 @@ public final class TargetStopper {
      * 差旅模式锁定偏离只通知时结论为绿,不会走到这里;
      * 软过期放行时结论为绿,同样不强停。
      */
-    public static void onCheckResult(Context ctx, RegionChecker.Result r) {
+    public static synchronized void onCheckResult(Context ctx,
+                                                   RegionChecker.Result r) {
         if (r.state == RegionChecker.STATE_GREEN) {
-            if (RegionChecker.prefs(ctx).getBoolean(
-                    RegionChecker.KEY_FORCE_STOP_DONE, false)) {
-                RegionChecker.prefs(ctx).edit()
-                        .putBoolean(RegionChecker.KEY_FORCE_STOP_DONE,
-                                false)
-                        .apply();
-            }
+            resetStopTracking(ctx);
             return;
         }
         if (!enabled(ctx)) return;
         // v15 仅监测模式:不强停,且不置已执行标记,
         // 切回提醒模式时本轮异常仍会触发强停
         if (NetAccess.monitorOnly(ctx)) return;
-        if (RegionChecker.prefs(ctx).getBoolean(
-                RegionChecker.KEY_FORCE_STOP_DONE, false)) {
-            return; // 同一异常状态只执行一次,恢复绿后重置
-        }
+        // 是否补停由 stopAll 的 5 分钟退避时间戳决定
         String reason = r.state == RegionChecker.STATE_RED
                 ? "红灯:不支持区域/偏离锁定国家"
                 : "黄灯:无法确认区域安全";
@@ -227,8 +228,8 @@ public final class TargetStopper {
         }
     }
 
-    private static void stopAll(Context ctx, String reason,
-                                boolean notify) {
+    private static synchronized void stopAll(Context ctx, String reason,
+                                              boolean notify) {
         final Context app = ctx.getApplicationContext();
         Set<String> targets = RegionChecker.getTargets(app);
         List<String> pkgs = new ArrayList<String>();
@@ -239,8 +240,41 @@ public final class TargetStopper {
             }
         }
         if (pkgs.isEmpty()) return;
-        RegionChecker.prefs(app).edit()
-                .putBoolean(RegionChecker.KEY_FORCE_STOP_DONE, true)
+        Collections.sort(pkgs);
+
+        SharedPreferences p = RegionChecker.prefs(app);
+        String scene = reason + "\n" + pkgs.toString();
+        boolean sameScene = scene.equals(p.getString(KEY_STOP_SCENE, ""));
+        int attempts = sameScene ? p.getInt(KEY_STOP_ATTEMPTS, 0) : 0;
+        long backoffUntil = sameScene ? p.getLong(KEY_STOP_BACKOFF, 0) : 0;
+        Set<String> attempted = sameScene
+                ? new HashSet<String>(p.getStringSet(KEY_STOP_ATTEMPTED,
+                        Collections.<String>emptySet()))
+                : new HashSet<String>();
+        Set<String> failed = sameScene
+                ? new HashSet<String>(p.getStringSet(KEY_STOP_FAILED,
+                        Collections.<String>emptySet()))
+                : new HashSet<String>();
+        long now = System.currentTimeMillis();
+        if (attempts >= 1 && now < backoffUntil) {
+            return; // 距上次强停不足 5 分钟,不重复执行
+        }
+        // killBackgroundProcesses 无返回值,无法验证成败:
+        // 异常持续时每 5 分钟对全部目标补停一次(进程复活兜底),
+        // 只记日志、不重复发高优先级通知;转绿重置。
+        List<String> pending = new ArrayList<String>(pkgs);
+        Collections.sort(pending);
+        boolean firstAttempt = attempts == 0;
+        attempted.addAll(pending);
+        failed.removeAll(pending);
+        attempts++;
+        p.edit().putBoolean(RegionChecker.KEY_FORCE_STOP_DONE, true)
+                .putStringSet(KEY_STOP_ATTEMPTED, attempted)
+                .putStringSet(KEY_STOP_FAILED, failed)
+                .putInt(KEY_STOP_ATTEMPTS, attempts)
+                .putLong(KEY_STOP_BACKOFF, now + RETRY_BACKOFF_MS)
+                .putString(KEY_STOP_SCENE, scene)
+                .putString(KEY_STOP_STATUS, "attempted")
                 .apply();
 
         // b. 目标正在前台:先弹回桌面使其退后台,否则杀不掉
@@ -248,50 +282,110 @@ public final class TargetStopper {
                 .ejectForegroundTarget(app, pkgs);
 
         StringBuilder names = new StringBuilder();
-        for (String pkg : pkgs) {
+        for (String pkg : pending) {
             if (names.length() > 0) names.append("、");
             names.append(labelFor(app, pkg));
-            scheduleKill(app, pkg);
+            scheduleKillTracked(app, pkg);
             RegionChecker.recordBlock(app,
                     "状态异常强停:" + reason
+                            + (firstAttempt ? "" : ",异常持续补停")
                             + ",已发出停止指令"
                             + "(killBackgroundProcesses"
                             + (ejected ? ",前台已弹回桌面" : "") + ")",
                     pkg);
         }
-        if (notify) {
+        if (notify && firstAttempt) {
             Notifications.alertWithAppDetails(app,
                     "状态异常，已停止 " + names + " 应用",
                     reason + "。已杀其后台进程(非系统级强行停止,"
                             + "登录数据未清除;重新打开仍会被拦截)。"
                             + "点此通知可打开应用信息页手动强行停止。"
                             + "换到合规网络、检测变绿后再打开。",
-                    pkgs.get(0));
+                    pending.get(0));
         }
     }
 
-    private static void scheduleKill(Context ctx, final String pkg) {
-        final Context app = ctx.getApplicationContext();
-        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
-            @Override public void run() {
-                killNow(app, pkg);
-                // 再补一刀:部分应用被杀后会短暂自启后台进程
-                new Handler(Looper.getMainLooper()).postDelayed(
-                        new Runnable() {
-                            @Override public void run() {
-                                killNow(app, pkg);
-                            }
-                        }, 4000);
-            }
-        }, KILL_DELAY_MS);
+    private static void resetStopTracking(Context ctx) {
+        SharedPreferences p = RegionChecker.prefs(ctx);
+        if (!p.getBoolean(RegionChecker.KEY_FORCE_STOP_DONE, false)
+                && !p.contains(KEY_STOP_SCENE)) {
+            return;
+        }
+        p.edit().putBoolean(RegionChecker.KEY_FORCE_STOP_DONE, false)
+                .remove(KEY_STOP_ATTEMPTED).remove(KEY_STOP_FAILED)
+                .remove(KEY_STOP_BACKOFF).remove(KEY_STOP_ATTEMPTS)
+                .remove(KEY_STOP_SCENE).remove(KEY_STOP_STATUS)
+                .apply();
     }
 
-    private static void killNow(Context ctx, String pkg) {
+    private static synchronized void markKillResult(Context ctx, String pkg,
+                                                     boolean success) {
+        SharedPreferences p = RegionChecker.prefs(ctx);
+        Set<String> failed = new HashSet<String>(p.getStringSet(
+                KEY_STOP_FAILED, Collections.<String>emptySet()));
+        if (success) failed.remove(pkg);
+        else failed.add(pkg);
+        // 不动 KEY_STOP_BACKOFF:补停节奏只由 stopAll 的
+        // 5 分钟时间戳控制,kill 成败无法验证。
+        p.edit().putStringSet(KEY_STOP_FAILED, failed)
+                .putString(KEY_STOP_STATUS,
+                        failed.isEmpty() ? "stopped" : "failed")
+                .apply();
+    }
+
+    private static void scheduleKill(Context ctx, final String pkg) {
+        scheduleKillInternal(ctx, pkg, false);
+    }
+
+    private static boolean scheduleKillTracked(Context ctx, final String pkg) {
+        return scheduleKillInternal(ctx, pkg, true);
+    }
+
+    private static boolean scheduleKillInternal(Context ctx, final String pkg,
+                                                 final boolean track) {
+        final Context app = ctx.getApplicationContext();
+        try {
+            boolean posted = new Handler(Looper.getMainLooper()).postDelayed(
+                    new Runnable() {
+                        @Override public void run() {
+                            boolean success = killNow(app, pkg);
+                            if (track) markKillResult(app, pkg, success);
+                            try {
+                                // 再补一刀:部分应用被杀后会短暂自启后台进程
+                                boolean again = new Handler(Looper.getMainLooper())
+                                        .postDelayed(new Runnable() {
+                                            @Override public void run() {
+                                                boolean second = killNow(app, pkg);
+                                                if (track) {
+                                                    markKillResult(app, pkg, second);
+                                                }
+                                            }
+                                        }, 4000);
+                                if (!again && track) {
+                                    markKillResult(app, pkg, false);
+                                }
+                            } catch (Exception error) {
+                                if (track) markKillResult(app, pkg, false);
+                            }
+                        }
+                    }, KILL_DELAY_MS);
+            if (!posted && track) markKillResult(app, pkg, false);
+            return posted;
+        } catch (Exception error) {
+            if (track) markKillResult(app, pkg, false);
+            return false;
+        }
+    }
+
+    private static boolean killNow(Context ctx, String pkg) {
         try {
             ActivityManager am = (ActivityManager)
                     ctx.getSystemService(Context.ACTIVITY_SERVICE);
-            if (am != null) am.killBackgroundProcesses(pkg);
+            if (am == null) return false;
+            am.killBackgroundProcesses(pkg);
+            return true;
         } catch (Exception ignored) {
+            return false;
         }
     }
 }
