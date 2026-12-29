@@ -65,6 +65,7 @@ public class MainActivity extends Activity {
     private TextView lockView;
     private TextView checklistView;
     private Button strictButton;
+    private Button asnLockButton;
     private Button vpnButton; // 要求本检测应用走 VPN 开关
     private Button travelButton; // v8 差旅模式
     private Button softStaleButton; // v8 软过期
@@ -388,13 +389,19 @@ public class MainActivity extends Activity {
                         confirmUnlock();
                     }
                 });
+        asnLockButton = addButton(root, "", dp(12),
+                new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        toggleAsnLock();
+                    }
+                });
         strictButton = addButton(root, "", dp(12),
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
                         boolean on = !RegionChecker
                                 .strictMode(MainActivity.this);
                         RegionChecker.setStrictMode(MainActivity.this, on);
-                        refreshStrictButton();
+                        refreshStrictButton(); refreshAsnLockButton();
         refreshVpnButton();
                         Toast.makeText(MainActivity.this,
                                 on ? "严格模式已开:数据中心IP/时区/SIM"
@@ -644,7 +651,7 @@ public class MainActivity extends Activity {
         }
         refreshTargetText();
         refreshLockText();
-        refreshStrictButton();
+        refreshStrictButton(); refreshAsnLockButton();
         refreshVpnButton();
         refreshTravelButton();
         refreshSoftStaleButton();
@@ -677,7 +684,7 @@ public class MainActivity extends Activity {
         super.onResume();
         refreshTargetText();
         refreshLockText();
-        refreshStrictButton();
+        refreshStrictButton(); refreshAsnLockButton();
         refreshVpnButton();
         refreshTravelButton();
         refreshSoftStaleButton();
@@ -1524,6 +1531,65 @@ public class MainActivity extends Activity {
                 : "要求本检测应用走 VPN:关（未走隧道只提示）");
     }
 
+    private void refreshAsnLockButton() {
+        if (asnLockButton == null) return;
+        String locked = RegionChecker.lockAsns(this);
+        asnLockButton.setText(locked.length() > 0
+                ? "常用 ASN 锁定:" + locked + "（偏离拦截，点此管理）"
+                : "常用 ASN 锁定:未锁定（点此锁定当前出口 ASN）");
+    }
+
+    private void toggleAsnLock() {
+        final String locked = RegionChecker.lockAsns(this);
+        final String current = lastResult != null
+                ? RegionChecker.normalizeAsn(lastResult.asn) : "";
+        if (locked.length() == 0) {
+            if (current.length() == 0) {
+                Toast.makeText(this, "先检测出口，拿到 ASN 后再锁定",
+                        Toast.LENGTH_LONG).show();
+                startCheck();
+                return;
+            }
+            RegionChecker.setLockAsns(this, current);
+            refreshAsnLockButton();
+            Toast.makeText(this, "已锁定常用 ASN:" + current
+                    + "，偏离将拦截", Toast.LENGTH_LONG).show();
+            startCheck();
+            return;
+        }
+        CharSequence[] items = current.length() > 0
+                && !("," + locked + ",").contains("," + current + ",")
+                ? new CharSequence[]{"把当前 ASN " + current + " 加入锁定",
+                        "解除 ASN 锁定"}
+                : new CharSequence[]{"解除 ASN 锁定"};
+        new AlertDialog.Builder(this)
+                .setTitle("常用 ASN 锁定:" + locked)
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface d,
+                                                  int which) {
+                        if (which == 0 && current.length() > 0
+                                && !("," + locked + ",")
+                                        .contains("," + current + ",")) {
+                            RegionChecker.setLockAsns(MainActivity.this,
+                                    locked + "," + current);
+                            Toast.makeText(MainActivity.this,
+                                    "已加入常用 ASN:" + current,
+                                    Toast.LENGTH_LONG).show();
+                        } else {
+                            RegionChecker.setLockAsns(MainActivity.this,
+                                    "");
+                            Toast.makeText(MainActivity.this,
+                                    "已解除 ASN 锁定",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                        refreshAsnLockButton();
+                        startCheck();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void refreshStrictButton() {
         strictButton.setText(RegionChecker.strictMode(this)
                 ? "严格模式:开（环境警告也拦截）"
@@ -1830,6 +1896,19 @@ public class MainActivity extends Activity {
                         + ")\n"
                 : "🟢 IP 类型:" + (r.connType.length() > 0
                         ? r.connType : "未知,未见托管标记") + "\n");
+        sb.append(r.sourceCount >= 2 && !r.sourcesDisagree
+                ? "🟢 三源国家:" + r.sourceCount + "/3 一致\n"
+                : "🟡 三源国家:" + r.sourceCount
+                        + "/3 成功" + (r.sourcesDisagree
+                                ? ",存在冲突" : ",不足两源") + "\n");
+        sb.append(r.asnMismatch
+                ? "🟡 ASN 核验:不一致/未知(拦截)\n"
+                : "🟢 ASN 核验:一致(" + r.asn + ")\n");
+        if (r.lockAsns.length() > 0) {
+            sb.append(r.asnLockDeviation
+                    ? "🟡 ASN 锁定:已偏离 " + r.lockAsns + "→" + r.asn + "\n"
+                    : "🟢 ASN 锁定:一致(" + r.lockAsns + ")\n");
+        }
         // 时区
         sb.append(r.tzMismatch ? "🟡 时区:设备 " : "🟢 时区:设备 ")
                 .append(r.deviceTimezone)
@@ -1954,13 +2033,13 @@ public class MainActivity extends Activity {
                 .append("\n");
         sb.append("国家/地区:")
                 .append(r.country.length() > 0 ? r.country : "未知");
-        if (r.countryA.length() > 0 || r.countryB.length() > 0) {
-            sb.append("(双源:");
-            sb.append(r.countryA.length() > 0 ? r.countryA : "失败");
-            sb.append(" / ");
-            sb.append(r.countryB.length() > 0 ? r.countryB : "失败");
-            sb.append(")");
-        }
+        sb.append("(三源 ").append(r.sourceCount).append("/3:ipapi ");
+        sb.append(r.countryCodeA.length() > 0 ? r.countryCodeA : "失败");
+        sb.append(" / ipwho ");
+        sb.append(r.countryCodeB.length() > 0 ? r.countryCodeB : "失败");
+        sb.append(" / Cloudflare ");
+        sb.append(r.countryCodeC.length() > 0 ? r.countryCodeC : "失败");
+        sb.append(")");
         sb.append("\n");
         sb.append("城市:").append(r.city.length() > 0 ? r.city : "未知")
                 .append("\n");
@@ -1972,6 +2051,17 @@ public class MainActivity extends Activity {
             if (r.hostingSuspect) sb.append("(疑似数据中心/代理)");
         }
         sb.append("\n");
+        if (r.ripeAsns.length() > 0) {
+            sb.append("RIPE BGP ASN:").append(r.ripeAsns);
+            if (r.ripePrefix.length() > 0)
+                sb.append(" · 前缀 ").append(r.ripePrefix);
+            sb.append("\n");
+        }
+        if (r.lockAsns.length() > 0) {
+            sb.append("锁定 ASN:").append(r.lockAsns)
+                    .append(r.asnLockDeviation ? "(已偏离,拦截)" : "(一致)")
+                    .append("\n");
+        }
         sb.append("移动网络:").append(r.roaming == 1 ? "漫游中"
                 : r.roaming == 0 ? "未漫游" : "未知");
         if (r.simMcc.length() > 0 || r.networkMcc.length() > 0) {
@@ -2988,6 +3078,7 @@ public class MainActivity extends Activity {
             settings.put("lock_country_name",
                     RegionChecker.lockName(this));
             settings.put("strict_mode", RegionChecker.strictMode(this));
+            settings.put("lock_asns", RegionChecker.lockAsns(this));
             settings.put("require_vpn", RegionChecker.requireVpn(this));
             settings.put("soft_stale", RegionChecker.softStale(this));
             settings.put("force_stop_targets",
@@ -3196,6 +3287,8 @@ public class MainActivity extends Activity {
         }
         // 所有解析与校验完成后、首次修改设置前保存当前快照。
         saveSnapshot("导入设置前");
+        RegionChecker.setLockAsns(this,
+                settings.optString("lock_asns", ""));
         RegionChecker.setSoftStale(this,
                 settings.optBoolean("soft_stale", false));
         refreshSoftStaleButton();
@@ -3265,7 +3358,7 @@ public class MainActivity extends Activity {
         }
         refreshTargetText();
         refreshLockText();
-        refreshStrictButton();
+        refreshStrictButton(); refreshAsnLockButton();
         refreshVpnButton();
         refreshTravelButton();
         refreshSoftStaleButton();
@@ -3387,6 +3480,9 @@ public class MainActivity extends Activity {
                                         }
                                     }
                                 }
+                                RegionChecker.setLockAsns(
+                                        MainActivity.this,
+                                        st.optString("lock_asns", ""));
                                 RegionChecker.setSoftStale(
                                         MainActivity.this,
                                         st.optBoolean("soft_stale",
@@ -3462,6 +3558,12 @@ public class MainActivity extends Activity {
             setupDone.add("出口国家未检测到,未锁定(手动处理)");
             manualQueue.add(ACT_LOCK);
         }
+        if (r.asn.length() > 0) {
+            RegionChecker.setLockAsns(this, r.asn);
+            setupDone.add("锁定常用 ASN:" + r.asn + "(偏离拦截)");
+        } else {
+            setupDone.add("出口 ASN 未检测到,未锁定 ASN");
+        }
         // 2) 常驻服务 + 兜底链 + 心跳
         try {
             startForegroundService(
@@ -3512,7 +3614,7 @@ public class MainActivity extends Activity {
                 + "不提醒;标记保持现状)");
         refreshLockText();
         refreshTargetText();
-        refreshStrictButton();
+        refreshStrictButton(); refreshAsnLockButton();
         refreshVpnButton();
         refreshTravelButton();
         refreshSoftStaleButton();

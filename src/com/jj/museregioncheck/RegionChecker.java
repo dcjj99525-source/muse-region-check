@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
@@ -111,6 +112,13 @@ public final class RegionChecker {
     // (无公开 API 可读其他应用联网开关,只能手动标记,见 NetAccess)
     public static final String KEY_MONITOR_ONLY_WHEN_OFF =
             "monitor_only_when_off";
+    // v18 三源共识 / RIPE ASN 核验 / 常用 ASN 锁定
+    public static final String KEY_LOCK_ASNS = "lock_asns";
+    public static final String KEY_ASN_LOCK_DEV = "asn_lock_deviation";
+    public static final String KEY_RIPE_CACHE_IP = "ripe_cache_ip";
+    public static final String KEY_RIPE_CACHE_ASNS = "ripe_cache_asns";
+    public static final String KEY_RIPE_CACHE_PREFIX = "ripe_cache_prefix";
+    public static final String KEY_RIPE_CACHE_MS = "ripe_cache_ms";
     public static final String KEY_MUSE_NET_MANUAL_OFF =
             "muse_net_manual_off";
     public static final long SOFT_STALE_RELEASE_MS = 30L * 60L * 1000L;
@@ -141,6 +149,17 @@ public final class RegionChecker {
         public String ip = "", country = "", countryCode = "", city = "", org = "";
         public String countryA = "", countryCodeA = "";   // ipapi.co
         public String countryB = "", countryCodeB = "";   // ipwho.is
+        public String countryCodeC = "", ipC = "", coloC = ""; // Cloudflare trace
+        public int sourceCount = 0;
+        public boolean sourcesDisagree = false;
+        public boolean cityDisagree = false;
+        public boolean asnMismatch = false;
+        public boolean ripeOk = false;
+        public String ripeAsns = "", ripePrefix = "";
+        public String lockAsns = "";
+        public boolean asnLockDeviation = false;
+        public boolean prevAsnLockDev = false;
+        public boolean torSuspect = false;
         public String ipv4 = "", ipv6 = "", ipv6Country = "";
         public int museStatus = -1;
         public String museFinalUrl = "";
@@ -194,6 +213,9 @@ public final class RegionChecker {
         public String stateText() {
             if (travelMode && state == STATE_GREEN)
                 return "🟢 差旅模式中，当前出口未见区域拦截，可以打开 Muse 登录";
+            if (asnLockDeviation) return "🟡 出口 ASN 已偏离锁定 ASN "
+                    + lockAsns + "→" + asn + "，已阻止打开 Muse";
+            if (sourcesDisagree) return "🟡 多源出口国家不一致，已阻止打开 Muse";
             if (lockDeviation) return "🔴 出口国家已偏离锁定国家 "
                     + lockCode + "→" + countryCode + "，已阻止打开 Muse";
             if (state == STATE_RED) return "🔴 当前在不支持区域，已阻止打开 Muse";
@@ -256,6 +278,34 @@ public final class RegionChecker {
         if (code == null) return "";
         String c = code.trim().toUpperCase(Locale.US);
         return c.matches("[A-Z]{2}") ? c : "";
+    }
+
+    public static String normalizeAsn(String asn) {
+        if (asn == null) return "";
+        String a = asn.trim().toUpperCase(Locale.US);
+        if (a.startsWith("AS")) a = a.substring(2);
+        return a.matches("[0-9]+") ? "AS" + a : "";
+    }
+
+    public static String lockAsns(Context ctx) {
+        return prefs(ctx).getString(KEY_LOCK_ASNS, "");
+    }
+
+    public static void setLockAsns(Context ctx, String asns) {
+        java.util.LinkedHashSet<String> out =
+                new java.util.LinkedHashSet<String>();
+        if (asns != null) {
+            for (String a : asns.split("[,\\s]+")) {
+                String n = normalizeAsn(a);
+                if (n.length() > 0) out.add(n);
+            }
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String a : out) {
+            if (sb.length() > 0) sb.append(",");
+            sb.append(a);
+        }
+        prefs(ctx).edit().putString(KEY_LOCK_ASNS, sb.toString()).apply();
     }
 
     public static boolean isChecking() {
@@ -453,6 +503,12 @@ public final class RegionChecker {
                             + r.countryCode + "，已阻止打开",
                     "出口国家跳变是登录异常的常见触发。切回锁定国家的"
                             + "固定出口后重新检测，变绿再打开 Muse。");
+        } else if (r.asnLockDeviation && !r.prevAsnLockDev) {
+            Notifications.alert(ctx,
+                    "出口 ASN 已偏离锁定 ASN，已阻止打开 Muse",
+                    "锁定 " + r.lockAsns + "，当前 " + r.asn
+                            + "（" + r.org + "）。出口网络已变化，"
+                            + "切回常用出口或确认后重新锁定 ASN。");
         } else if (r.jumpNew) {
             Notifications.alert(ctx, "出口国家频繁跳变，已阻止打开 Muse",
                     "1 小时内出现多个出口国家。固定一个国家出口，"
@@ -559,6 +615,9 @@ public final class RegionChecker {
         final String[] cityA = {""}, cityB = {""}, orgA = {""}, orgB = {""};
         final String[] asnA = {""}, asnB = {""}, typeB = {""}, tzA = {""}, tzB = {""};
         final boolean[] proxyB = {false};
+        final boolean[] torB = {false};
+        final String[] errC = {""};
+        final boolean[] okC = {false};
         final boolean[] v6GeoFail = {false}, v4Mismatch = {false};
         final String[] v6Code = {""};
 
@@ -606,6 +665,7 @@ public final class RegionChecker {
                             proxyB[0] = sec.optBoolean("proxy", false)
                                     || sec.optBoolean("vpn", false)
                                     || sec.optBoolean("tor", false);
+                            torB[0] = sec.optBoolean("tor", false);
                         }
                         okB[0] = ipB[0].length() > 0 && r.countryB.length() > 0
                                 && r.countryCodeB.length() == 2;
@@ -613,6 +673,32 @@ public final class RegionChecker {
                     if (!okB[0]) errB[0] = "ipwho.is 返回不完整";
                 } catch (Exception e) {
                     errB[0] = "ipwho.is 失败";
+                }
+            }
+        });
+        Thread tC = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String body = fetch(
+                            "https://www.cloudflare.com/cdn-cgi/trace",
+                            9000).body;
+                    for (String line : body.split("\\n")) {
+                        int eq = line.indexOf('=');
+                        if (eq <= 0) continue;
+                        String k = line.substring(0, eq).trim();
+                        String v = line.substring(eq + 1).trim();
+                        if ("ip".equals(k)) r.ipC = v;
+                        else if ("loc".equals(k))
+                            r.countryCodeC = validCountryCode(v);
+                        else if ("colo".equals(k)) r.coloC = v;
+                    }
+                    // XX=未知、T1=Tor 均不算有效国家源
+                    okC[0] = r.ipC.length() > 0
+                            && r.countryCodeC.length() == 2
+                            && !"XX".equals(r.countryCodeC);
+                    if (!okC[0]) errC[0] = "Cloudflare trace 返回不完整";
+                } catch (Exception e) {
+                    errC[0] = "Cloudflare trace 失败";
                 }
             }
         });
@@ -723,7 +809,7 @@ public final class RegionChecker {
                 }
             }
         });
-        Thread[] threads = {tA, tB, tV4, tV6, tMuse, tDns};
+        Thread[] threads = {tA, tB, tC, tV4, tV6, tMuse, tDns};
         long deadline = SystemClock.elapsedRealtime() + CHECK_DEADLINE_MS;
         for (Thread t : threads) t.start();
         boolean timedOut = false;
@@ -753,17 +839,41 @@ public final class RegionChecker {
             return timeout;
         }
 
-        // 双源汇总
-        boolean sourcesDisagree = false;
-        if (okA[0] && okB[0]) {
-            String codeA = r.countryCodeA.toUpperCase(Locale.US);
-            String codeB = r.countryCodeB.toUpperCase(Locale.US);
-            if (codeA.length() > 0 && codeB.length() > 0
-                    && !codeA.equals(codeB)) {
-                sourcesDisagree = true;
-                r.notes.add("双源国家不一致(" + r.countryA + " / "
-                        + r.countryB + ")");
+        // v18 三源汇总:ipapi.co + ipwho.is + Cloudflare trace。
+        // 绿灯至少两源成功且全部成功源国家一致;任一冲突即黄灯。
+        java.util.Map<String,Integer> votes =
+                new java.util.HashMap<String,Integer>();
+        String[] codes = {
+                okA[0] ? r.countryCodeA : "",
+                okB[0] ? r.countryCodeB : "",
+                okC[0] ? r.countryCodeC : ""};
+        for (String code : codes) {
+            if (code.length() == 2) {
+                Integer n = votes.get(code);
+                votes.put(code, n == null ? 1 : n + 1);
+                r.sourceCount++;
             }
+        }
+        String consensusCode = "";
+        int consensusVotes = 0;
+        for (java.util.Map.Entry<String,Integer> e : votes.entrySet()) {
+            if (e.getValue() > consensusVotes) {
+                consensusVotes = e.getValue();
+                consensusCode = e.getKey();
+            }
+        }
+        boolean sourcesDisagree = votes.size() > 1;
+        r.sourcesDisagree = sourcesDisagree;
+        if (sourcesDisagree) {
+            r.notes.add("三源国家不一致(ipapi " 
+                    + (okA[0] ? r.countryCodeA : "失败") + " / ipwho "
+                    + (okB[0] ? r.countryCodeB : "失败")
+                    + " / Cloudflare "
+                    + (okC[0] ? r.countryCodeC : "失败") + ")");
+        }
+        if (r.sourceCount < 2) {
+            r.notes.add("出口国家成功源不足两源(" + r.sourceCount
+                    + "/3),无法交叉确认");
         }
         if (okA[0]) {
             r.ip = ipA[0]; r.country = r.countryA;
@@ -781,11 +891,37 @@ public final class RegionChecker {
             r.notes.add("出口检测源均失败");
         }
 
-        r.asn = asnA[0].length() > 0 ? asnA[0] : asnB[0];
+        if (consensusVotes >= 2) {
+            r.countryCode = consensusCode;
+            if (consensusCode.equals(r.countryCodeB)
+                    && r.countryB.length() > 0) r.country = r.countryB;
+            else if (consensusCode.equals(r.countryCodeA)
+                    && r.countryA.length() > 0) r.country = r.countryA;
+        }
+        if (!okC[0] && errC[0].length() > 0) r.notes.add(errC[0]);
+        // 城市库误差大:不一致只提示,严格模式才拦截
+        if (okA[0] && okB[0] && cityA[0].length() > 0
+                && cityB[0].length() > 0
+                && !cityA[0].equalsIgnoreCase(cityB[0])) {
+            r.cityDisagree = true;
+            r.notes.add("双源城市不一致(" + cityA[0] + " / "
+                    + cityB[0] + ",城市定位仅供参考)");
+        }
+        String asnNormA = normalizeAsn(asnA[0]);
+        String asnNormB = normalizeAsn(asnB[0]);
+        if (asnNormA.length() > 0 && asnNormB.length() > 0
+                && !asnNormA.equals(asnNormB)) {
+            r.asnMismatch = true;
+            r.notes.add("双源 ASN 不一致(" + asnNormA + " / "
+                    + asnNormB + "),疑似分流或出口池跨网");
+        }
+        r.asn = asnNormA.length() > 0 ? asnNormA : asnNormB;
         r.connType = typeB[0];
         r.ipTimezone = tzA[0].length() > 0 ? tzA[0] : tzB[0];
+        r.torSuspect = torB[0];
         r.hostingSuspect = "hosting".equalsIgnoreCase(r.connType)
                 || proxyB[0];
+        if (r.torSuspect) r.notes.add("疑似 Tor 出口,按黄灯拦截");
         if (r.hostingSuspect) {
             r.notes.add(proxyB[0] ? "疑似代理/VPN 出口 IP"
                     : "疑似数据中心/托管 IP");
@@ -893,6 +1029,84 @@ public final class RegionChecker {
             }
         }
 
+        // v18 RIPEstat BGP 核验:出口 IP 的实际宣告 ASN 与情报源 ASN
+        // 是否一致。结果按 IP 缓存 6 小时,减少第三方查询。
+        if (r.ipOk && r.ip.length() > 0) {
+            SharedPreferences rp = prefs(ctx);
+            long ripeAge = System.currentTimeMillis()
+                    - rp.getLong(KEY_RIPE_CACHE_MS, 0);
+            if (r.ip.equals(rp.getString(KEY_RIPE_CACHE_IP, ""))
+                    && ripeAge >= 0 && ripeAge < 6L * 3600 * 1000) {
+                r.ripeAsns = rp.getString(KEY_RIPE_CACHE_ASNS, "");
+                r.ripePrefix = rp.getString(KEY_RIPE_CACHE_PREFIX, "");
+                r.ripeOk = r.ripeAsns.length() > 0;
+            } else {
+                long remaining = deadline
+                        - SystemClock.elapsedRealtime();
+                if (remaining > 1500) {
+                    try {
+                        String url = "https://stat.ripe.net/data/"
+                                + "network-info/data.json?resource="
+                                + java.net.URLEncoder.encode(r.ip, "UTF-8")
+                                + "&sourceapp=muse-region-check";
+                        JSONObject j = new JSONObject(fetch(url,
+                                (int) Math.min(8000L, remaining)).body);
+                        JSONObject data = j.optJSONObject("data");
+                        JSONArray arr = data != null
+                                ? data.optJSONArray("asns") : null;
+                        StringBuilder sb = new StringBuilder();
+                        if (arr != null) {
+                            for (int i = 0; i < arr.length(); i++) {
+                                String n = normalizeAsn(
+                                        arr.optString(i, ""));
+                                if (n.length() > 0) {
+                                    if (sb.length() > 0) sb.append(",");
+                                    sb.append(n);
+                                }
+                            }
+                        }
+                        r.ripeAsns = sb.toString();
+                        r.ripePrefix = data != null
+                                ? data.optString("prefix", "") : "";
+                        r.ripeOk = r.ripeAsns.length() > 0;
+                        if (r.ripeOk) {
+                            rp.edit().putString(KEY_RIPE_CACHE_IP, r.ip)
+                                    .putString(KEY_RIPE_CACHE_ASNS,
+                                            r.ripeAsns)
+                                    .putString(KEY_RIPE_CACHE_PREFIX,
+                                            r.ripePrefix)
+                                    .putLong(KEY_RIPE_CACHE_MS,
+                                            System.currentTimeMillis())
+                                    .apply();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            if (r.ripeOk && r.asn.length() > 0) {
+                boolean match = false;
+                for (String a : r.ripeAsns.split(",")) {
+                    if (a.equals(r.asn)) match = true;
+                }
+                if (!match) {
+                    r.asnMismatch = true;
+                    r.notes.add("RIPE BGP 宣告 ASN(" + r.ripeAsns
+                            + ")与情报源 ASN(" + r.asn + ")不一致");
+                }
+            } else if (!r.ripeOk) {
+                r.notes.add("RIPE ASN 核验未取到结果");
+                // 双源 ASN 已一致时可由双源互证;否则无法确认 ASN
+                if (!(asnNormA.length() > 0
+                        && asnNormA.equals(asnNormB))) {
+                    r.asnMismatch = true;
+                }
+            }
+            if (r.asn.length() == 0) {
+                r.asnMismatch = true;
+                r.notes.add("出口 ASN 未知,无法确认出口网络");
+            }
+        }
+
         // v4:锁定国家 / 国家跳变 / 严格模式
         SharedPreferences p = prefs(ctx);
         r.lockCode = p.getString(KEY_LOCK_CODE, "");
@@ -914,8 +1128,28 @@ public final class RegionChecker {
                         + "→" + curCode);
             }
         }
+        r.lockAsns = p.getString(KEY_LOCK_ASNS, "");
+        r.prevAsnLockDev = p.getBoolean(KEY_ASN_LOCK_DEV, false);
+        if (r.lockAsns.length() > 0 && r.ipOk && r.asn.length() > 0) {
+            boolean inLock = false;
+            for (String a : r.lockAsns.split(",")) {
+                if (a.trim().equals(r.asn)) inLock = true;
+            }
+            if (!inLock) {
+                if (r.travelMode) {
+                    r.notes.add("差旅模式:出口 ASN 偏离锁定 "
+                            + r.lockAsns + "→" + r.asn
+                            + "(只通知不拦截)");
+                } else {
+                    r.asnLockDeviation = true;
+                    r.notes.add("出口 ASN 偏离锁定 " + r.lockAsns
+                            + "→" + r.asn);
+                }
+            }
+        }
         applyJumpLogic(ctx, r, curCode);
         boolean warnBlock = r.strictMode && (r.hostingSuspect
+                || r.cityDisagree
                 || (!r.travelMode && (r.tzMismatch || r.simMismatch)));
         if (warnBlock) r.notes.add("严格模式:环境警告按黄灯拦截");
 
@@ -984,7 +1218,10 @@ public final class RegionChecker {
         } else if (r.ipOk
                 && r.museStatus >= 200 && r.museStatus < 400
                 && r.hasNetwork && r.networkValidated
-                && !sourcesDisagree && !v6Mismatch && !v4Mismatch[0]
+                && r.sourceCount >= 2 && consensusVotes >= 2
+                && !sourcesDisagree && !r.asnMismatch
+                && !r.asnLockDeviation && !r.torSuspect
+                && !v6Mismatch && !v4Mismatch[0]
                 && !v6GeoFail[0] && !r.jumpHold && !warnBlock
                 && !r.vpnDown && !r.domainBlock && !r.mutationBlock
                 && (!r.dnsChecked || r.dnsOk)) {
@@ -1428,6 +1665,7 @@ public final class RegionChecker {
                 .putString(KEY_ASN, r.asn.length() > 0 ? r.asn
                         : p.getString(KEY_ASN, ""))
                 .putBoolean(KEY_LOCK_DEV, r.lockDeviation)
+                .putBoolean(KEY_ASN_LOCK_DEV, r.asnLockDeviation)
                 .putBoolean(KEY_VPN_DOWN, r.vpnDown)
                 .putBoolean(KEY_VPN_BASELINE,
                         r.vpnBaselineSeen)
