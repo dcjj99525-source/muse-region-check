@@ -1,0 +1,1498 @@
+package com.jj.museregioncheck;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.ProxyInfo;
+import android.telephony.TelephonyManager;
+import android.os.Handler;
+import android.os.Looper;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.InetAddress;
+import java.net.URL;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.TimeZone;
+
+/**
+ * 共享检测逻辑 v4:多信号、fail-closed。
+v4 新增:常用国家锁定(偏离→红)、1 小时国家跳变检测(→黄,连续两次一致恢复)、
+IP 类型/ASN(数据中心/代理提示)、时区/SIM/DNS 环境一致性自检。
+数据中心 IP、时区、SIM 不一致默认只警告不拦截(出口节点多为托管 IP、
+SIM 国家与出口国家常不同,强制拦截会使应用永远非绿),严格模式开启后才拦截。
+ * 绿色必须同时满足:网络已验证(非 captive portal)、双源出口国家一致
+ * (任一源失败可用另一源)、IPv4/IPv6 出口国家一致(无 v6 不算异常)、
+ * muse.ai 可达且最终 URL 与正文均无区域拦截字样。
+ * 任一关键信号异常 → 黄色(拦截);检测到拦截字样 → 红色(拦截)。
+ * 状态超过 10 分钟未更新视为过期,按黄色拦截。
+ * v7(Grok 联网搜索建议采纳):VPN 隧道状态(TRANSPORT_VPN,可设
+ * 「要求 VPN 在线」,断开拦截;默认只提示,兼容路由器侧代理)、
+ * muse.ai 多域名出口核对(重定向链主机 + Cloudflare cf-ray colo
+ * 国家 + 解析 IP 国家粗检)、系统语言一致性、ASN/IP 类型突变告警
+ * (与跳变联动加权)、系统代理检测。
+ * 只做检测提醒,无代理/伪装/绕过功能。
+ */
+public final class RegionChecker {
+
+    public static final int STATE_YELLOW = 0;
+    public static final int STATE_GREEN = 1;
+    public static final int STATE_RED = 2;
+
+    public static final String PREFS = "region_check";
+    public static final String KEY_STATE = "state";
+    public static final String KEY_STATE_TEXT = "state_text";
+    public static final String KEY_TARGET_PKG = "target_pkg";       // v2 单目标,迁移用
+    public static final String KEY_TARGET_LABEL = "target_label";   // v2
+    public static final String KEY_TARGETS = "target_pkgs";         // v3 多目标 Set
+    public static final String KEY_SERVICE_ENABLED = "service_enabled";
+    public static final String KEY_LAST_CHECK = "last_check_ms";
+    public static final String KEY_HAS_STATE = "has_state";
+    public static final String KEY_COUNTRY = "country";
+    public static final String KEY_HISTORY = "history";
+    public static final String KEY_LOCK_CODE = "lock_country_code";
+    public static final String KEY_LOCK_NAME = "lock_country_name";
+    public static final String KEY_STRICT = "strict_mode";
+    public static final String KEY_ASN = "asn";
+    public static final String KEY_JUMP_HOLD = "jump_hold";
+    public static final String KEY_STABLE_CODE = "stable_code";
+    public static final String KEY_STABLE_COUNT = "stable_count";
+    public static final String KEY_STABLE_MS = "stable_ms";
+    public static final String KEY_LOCK_DEV = "lock_deviation";
+    // v7
+    public static final String KEY_REQUIRE_VPN = "require_vpn";
+    public static final String KEY_OPEN_CHROME_FIRST = "open_chrome_first";
+    // v11 手动指定的 Muse 应用包名
+    public static final String KEY_MUSE_PKG = "muse_pkg";
+    public static final String KEY_VPN_BASELINE = "vpn_baseline_seen";
+    public static final String KEY_VPN_DOWN = "vpn_down";
+    public static final String KEY_CONN_TYPE = "conn_type";
+    // v8
+    public static final String KEY_TRAVEL_UNTIL = "travel_until_ms";
+    public static final String KEY_SOFT_STALE = "soft_stale";
+    public static final String KEY_BLOCK_LOG = "block_log";
+    public static final String KEY_COUNTRY_CODE = "country_code";
+    public static final String KEY_SOFT_RELEASE_NOTIFIED = "soft_release_notified_for";
+    // v9 状态异常自动停止目标应用(默认开)
+    public static final String KEY_FORCE_STOP_TARGETS = "force_stop_targets";
+    public static final String KEY_FORCE_STOP_DONE = "force_stop_done";
+    // v12 打开前实时复检 / 目标前台加密监测(均默认开)
+    public static final String KEY_OPEN_RECHECK = "open_recheck";
+    public static final String KEY_FAST_MONITOR = "fast_monitor";
+    // v13 息屏自动关闭 Muse(默认开);handled=本次息屏已执行,
+    // 亮屏后清除,兜底补查据此避免同一次息屏重复记日志
+    public static final String KEY_SCREEN_OFF_STOP = "screen_off_stop";
+    public static final String KEY_SCREEN_OFF_HANDLED =
+            "screen_off_handled";
+    public static final String KEY_SCREEN_OFF_LAST_MS =
+            "screen_off_last_ms";
+    // v14 异常时提醒清理 Muse 缓存(默认开,仅引导不自动清);
+    // done/dialog_done=本轮异常已提醒/已弹窗,转绿重置
+    public static final String KEY_CACHE_GUIDE = "cache_guide";
+    public static final String KEY_CACHE_GUIDE_DONE =
+            "cache_guide_done";
+    public static final String KEY_CACHE_GUIDE_DIALOG_DONE =
+            "cache_guide_dialog_done";
+    // v15 Muse 联网全关时仅监测(默认开)+ 手动标记联网全关
+    // (无公开 API 可读其他应用联网开关,只能手动标记,见 NetAccess)
+    public static final String KEY_MONITOR_ONLY_WHEN_OFF =
+            "monitor_only_when_off";
+    public static final String KEY_MUSE_NET_MANUAL_OFF =
+            "muse_net_manual_off";
+    public static final long SOFT_STALE_RELEASE_MS = 30L * 60L * 1000L;
+
+    public static final long FRESH_MS = 10L * 60L * 1000L;
+    private static final int HISTORY_MAX = 400; // 24h 跳变统计
+
+    private static final String[] BLOCK_PHRASES = {
+            "unsupported region",
+            "unsupported-region",
+            "not available in your country",
+            "not available in your region",
+            "not-available-in-your-country",
+            "not supported in your country",
+            "not supported in your region",
+            "geo restricted",
+            "geo-restricted",
+            "region not supported",
+            "不支持的区域",
+            "不支持区域",
+            "所在地区不支持",
+            "所在区域不支持"
+    };
+
+    private RegionChecker() {}
+
+    public static class Result {
+        public String ip = "", country = "", countryCode = "", city = "", org = "";
+        public String countryA = "", countryCodeA = "";   // ipapi.co
+        public String countryB = "", countryCodeB = "";   // ipwho.is
+        public String ipv4 = "", ipv6 = "", ipv6Country = "";
+        public int museStatus = -1;
+        public String museFinalUrl = "";
+        public boolean ipOk = false;
+        public boolean blocked = false;
+        public boolean networkValidated = false;
+        public boolean hasNetwork = false;
+        // v4
+        public String asn = "", connType = "", ipTimezone = "";
+        public String lockCode = "", lockName = "";
+        public boolean lockDeviation = false;
+        public boolean jumpHold = false, jumpNew = false;
+        public int jumps24h = 0;
+        public boolean hostingSuspect = false;
+        public String simCountry = "", deviceTimezone = "";
+        public boolean tzMismatch = false, simMismatch = false;
+        public boolean dnsOk = false, dnsChecked = false;
+        public boolean strictMode = false;
+        public String prevAsn = "";
+        public boolean prevLockDev = false;
+        // v7 VPN 隧道
+        public boolean vpnTransport = false;
+        public boolean requireVpn = false;
+        public boolean vpnDown = false;        // 要求 VPN 但未走 VPN
+        public boolean vpnBaselineSeen = false;
+        public boolean prevVpnDown = false;
+        // v7 多域名核对
+        public String museColo = "";           // cf-ray 机房代码,如 NRT
+        public String museColoCountry = "";    // 机房所在国家代码(粗)
+        public boolean domainBlock = false;    // colo 在不支持地区
+        public String museResolvedIp = "";
+        public String museResolvedCountry = "";
+        // v7 语言 / 系统代理 / ASN 突变
+        public String localeTag = "";
+        public boolean localeMismatch = false;
+        public String systemProxy = "";
+        public boolean asnTypeMutation = false;
+        public String prevConnType = "";
+        public boolean mutationBlock = false;  // 突变+跳变联动拦截
+        // v8 漫游/差旅/跳变豁免
+        public int roaming = -1; // -1 未知 0 否 1 是
+        public String simMcc = "", networkMcc = "", networkOperator = "";
+        public boolean travelMode = false;
+        public boolean lockDeviationTravel = false;
+        public boolean jumpExempt = false;
+        public String jumpExemptReason = "";
+        public final List<String> notes = new ArrayList<String>();
+        public int state = STATE_YELLOW;
+        public long checkedAt = 0;
+
+        public String stateText() {
+            if (travelMode && state == STATE_GREEN)
+                return "🟢 差旅模式中，当前出口未见区域拦截，可以打开 Muse 登录";
+            if (lockDeviation) return "🔴 出口国家已偏离锁定国家 "
+                    + lockCode + "→" + countryCode + "，已阻止打开 Muse";
+            if (state == STATE_RED) return "🔴 当前在不支持区域，已阻止打开 Muse";
+            if (vpnDown) return "🟡 隧道已断开（要求 VPN 在线），已阻止打开 Muse";
+            if (jumpHold) return "🟡 出口国家频繁跳变，已阻止打开 Muse";
+            if (state == STATE_GREEN) return "🟢 当前出口未见区域拦截，可以打开 Muse 登录";
+            return "🟡 无法确认区域安全，先别登录";
+        }
+
+        public String notesText() {
+            StringBuilder sb = new StringBuilder();
+            for (String n : notes) {
+                if (sb.length() > 0) sb.append("；");
+                sb.append(n);
+            }
+            return sb.toString();
+        }
+
+        public String residentText() {
+            String time = new SimpleDateFormat("HH:mm", Locale.CHINA)
+                    .format(new Date(checkedAt > 0 ? checkedAt
+                            : System.currentTimeMillis()));
+            String c = country.length() > 0 ? country : "未知地区";
+            return stateText() + "\n" + c + " · 上次检测 " + time;
+        }
+    }
+
+    public interface Callback {
+        void onResult(Result r, int oldState);
+    }
+
+    // ---- 异步检测:全局单飞,多调用方合并回调 ----
+    private static boolean asyncRunning = false;
+    private static final List<Callback> pendingCallbacks =
+            new ArrayList<Callback>();
+    private static long lastAsyncStartMs = 0;
+
+    private static final List<Callback> freshCallbacks =
+            new ArrayList<Callback>();
+
+    public static boolean isChecking() {
+        synchronized (RegionChecker.class) {
+            return asyncRunning;
+        }
+    }
+
+    /**
+     * 异步检测并保存/发过渡通知,回调在主线程。
+     * force=false 时距上次检测开始不足 10 秒则跳过(防抖),返回 false。
+     */
+    public static boolean asyncCheck(final Context ctx, boolean force,
+                                     Callback callback) {
+        final Context app = ctx.getApplicationContext();
+        synchronized (RegionChecker.class) {
+            long now = System.currentTimeMillis();
+            if (asyncRunning) {
+                if (callback != null) pendingCallbacks.add(callback);
+                return true;
+            }
+            if (!force && now - lastAsyncStartMs < 10000) {
+                return false;
+            }
+            asyncRunning = true;
+            lastAsyncStartMs = now;
+            if (callback != null) pendingCallbacks.add(callback);
+        }
+        startAsync(app);
+        return true;
+    }
+
+    /**
+     * v12 打开前实时复检:保证回调拿到的是调用之后才开始的
+     * 全新检测结论,不用缓存、也不搭正在跑的旧检测的车——
+     * 若已有检测在跑,等它结束后立刻再跑一次新的。
+     */
+    public static void asyncFreshCheck(final Context ctx,
+                                       Callback callback) {
+        final Context app = ctx.getApplicationContext();
+        synchronized (RegionChecker.class) {
+            if (asyncRunning) {
+                if (callback != null) freshCallbacks.add(callback);
+                return;
+            }
+            asyncRunning = true;
+            lastAsyncStartMs = System.currentTimeMillis();
+            if (callback != null) pendingCallbacks.add(callback);
+        }
+        startAsync(app);
+    }
+
+    private static void startAsync(final Context app) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                Result r = check(app);
+                boolean hadState = prefs(app)
+                        .getBoolean(KEY_HAS_STATE, false);
+                final int oldState = saveResult(app, r);
+                handleTransition(app, oldState, r, hadState);
+                // v9:红/黄拦截级自动停止目标应用(同一异常期只执行
+                // 一次,变绿重置);差旅锁定偏离/软过期放行结论为绿,
+                // 不会触发。v12 前台加密监测下结论转非绿同样走这里,
+                // 立即弹回+强停,不等下一轮。
+                TargetStopper.onCheckResult(app, r);
+                // v14:红/黄异常期提醒一次引导清理 Muse 缓存
+                // (独立于强停开关;转绿重置标记)
+                CacheGuide.onCheckResult(app, r);
+                RegionCheckService.onExternalResult(r);
+                final List<Callback> cbs;
+                boolean rerun;
+                synchronized (RegionChecker.class) {
+                    cbs = new ArrayList<Callback>(pendingCallbacks);
+                    pendingCallbacks.clear();
+                    if (!freshCallbacks.isEmpty()) {
+                        // 有打开前复检在排队:立刻再跑一次全新检测
+                        pendingCallbacks.addAll(freshCallbacks);
+                        freshCallbacks.clear();
+                        lastAsyncStartMs = System.currentTimeMillis();
+                        rerun = true;
+                    } else {
+                        asyncRunning = false;
+                        rerun = false;
+                    }
+                }
+                final Result result = r;
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                    @Override public void run() {
+                        for (Callback cb : cbs) {
+                            try { cb.onResult(result, oldState); }
+                            catch (Exception ignored) {}
+                        }
+                    }
+                });
+                if (rerun) startAsync(app);
+            }
+        }).start();
+    }
+
+    /** 状态过渡通知:变红高优先级;红/黄恢复绿普通通知。 */
+    private static void handleTransition(Context ctx, int oldState, Result r,
+                                         boolean hadState) {
+        if (!hadState) return;
+        // v15 仅监测模式(Muse 联网全关):只记录,不发任何提醒通知
+        if (NetAccess.monitorOnly(ctx)) return;
+        if (r.lockDeviation && !r.prevLockDev) {
+            Notifications.alert(ctx,
+                    "出口国家已偏离锁定国家 " + r.lockCode + "→"
+                            + r.countryCode + "，已阻止打开",
+                    "出口国家跳变是登录异常的常见触发。切回锁定国家的"
+                            + "固定出口后重新检测，变绿再打开 Muse。");
+        } else if (r.jumpNew) {
+            Notifications.alert(ctx, "出口国家频繁跳变，已阻止打开 Muse",
+                    "1 小时内出现多个出口国家。固定一个国家出口，"
+                            + "连续两次检测一致后自动恢复。");
+        } else if (r.state == STATE_RED && oldState != STATE_RED) {
+            Notifications.alert(ctx,
+                    "当前在不支持区域，已阻止打开 Muse",
+                    "检测到区域拦截提示。换到合规网络后重新检测，变绿再打开 Muse 登录。");
+        } else if (r.state == STATE_GREEN && oldState != STATE_GREEN) {
+            Notifications.info(ctx,
+                    "区域已恢复正常，可以打开 Muse",
+                    (r.country.length() > 0 ? r.country + " · " : "")
+                            + "当前出口未见区域拦截。");
+        }
+        if (r.vpnDown && !r.prevVpnDown) {
+            Notifications.alert(ctx, "隧道已断开，已阻止打开 Muse",
+                    "当前网络未走 VPN 隧道（已开启「要求 VPN 在线」）。"
+                            + "恢复隧道并重新检测变绿后再打开 Muse，"
+                            + "避免直连出口登录。");
+        } else if (!r.vpnDown && r.prevVpnDown && r.vpnTransport) {
+            Notifications.info(ctx, "隧道已恢复",
+                    "VPN 隧道已重新连接，正在按出口区域结论放行。");
+        }
+        if (r.jumpExempt) {
+            Notifications.info(ctx, "出口国家变化（已豁免拦截）",
+                    r.jumpExemptReason + "。同 ASN/运营商网关跳变只通知"
+                            + "不拦截，已记录日志。");
+        }
+        if (r.asnTypeMutation) {
+            Notifications.alert(ctx, "出口 IP 类型突变",
+                    "IP 类型 " + r.prevConnType + " → " + r.connType
+                            + "（" + r.asn + " " + r.org + "）。"
+                            + "住宅/IDC 类型突变是登录异常信号，"
+                            + "建议固定出口后重新检测。");
+        }
+        if (r.asn.length() > 0 && r.prevAsn.length() > 0
+                && !r.asn.equals(r.prevAsn)) {
+            Notifications.info(ctx, "出口 ASN 已变化",
+                    r.prevAsn + " → " + r.asn
+                            + "（" + r.org + "）。出口频繁变化会增加"
+                            + "登录异常风险，建议固定出口。");
+        }
+    }
+
+    /** 同步检测,须在后台线程调用。各信号并行抓取。 */
+    public static Result check(Context ctx) {
+        final Result r = new Result();
+        r.checkedAt = System.currentTimeMillis();
+
+        // 信号 0:网络连通性 / captive portal
+        try {
+            ConnectivityManager cm = (ConnectivityManager)
+                    ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network net = cm != null ? cm.getActiveNetwork() : null;
+            if (net != null) {
+                r.hasNetwork = true;
+                NetworkCapabilities caps = cm.getNetworkCapabilities(net);
+                r.networkValidated = caps != null
+                        && caps.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && caps.hasCapability(
+                                NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                r.vpnTransport = caps != null && caps.hasTransport(
+                        NetworkCapabilities.TRANSPORT_VPN);
+            }
+            // VPN 在线时活动网络通常就是 VPN 网络;再扫全部网络兜底
+            if (cm != null && !r.vpnTransport) {
+                for (Network n : cm.getAllNetworks()) {
+                    NetworkCapabilities c = cm.getNetworkCapabilities(n);
+                    if (c != null && c.hasTransport(
+                            NetworkCapabilities.TRANSPORT_VPN)) {
+                        r.vpnTransport = true;
+                        break;
+                    }
+                }
+            }
+            // 系统级代理(v7):getDefaultProxy + JVM 代理属性
+            if (cm != null) {
+                ProxyInfo pi = cm.getDefaultProxy();
+                if (pi != null && pi.getHost() != null
+                        && pi.getHost().length() > 0) {
+                    r.systemProxy = pi.getHost() + ":" + pi.getPort();
+                }
+            }
+            if (r.systemProxy.length() == 0) {
+                String ph = System.getProperty("https.proxyHost");
+                if (ph == null || ph.length() == 0) {
+                    ph = System.getProperty("http.proxyHost");
+                }
+                if (ph != null && ph.length() > 0) {
+                    String pp = System.getProperty("https.proxyPort");
+                    if (pp == null) pp = System.getProperty("http.proxyPort");
+                    r.systemProxy = ph + (pp != null ? ":" + pp : "");
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (!r.hasNetwork) {
+            r.notes.add("无可用网络");
+        } else if (!r.networkValidated) {
+            r.notes.add("网络未通过连通性验证(可能需登录门户)");
+        }
+
+        final String[] errA = {""}, errB = {""};
+        final boolean[] okA = {false}, okB = {false};
+        final String[] ipA = {""}, ipB = {""};
+        final String[] cityA = {""}, cityB = {""}, orgA = {""}, orgB = {""};
+        final String[] asnA = {""}, asnB = {""}, typeB = {""}, tzA = {""}, tzB = {""};
+        final boolean[] proxyB = {false};
+        final boolean[] v6GeoFail = {false}, v4Mismatch = {false};
+        final String[] v6Code = {""};
+
+        Thread tA = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject j = new JSONObject(
+                            fetch("https://ipapi.co/json/", 9000).body);
+                    ipA[0] = j.optString("ip", "");
+                    r.countryA = j.optString("country_name", "");
+                    r.countryCodeA = j.optString("country_code", "");
+                    cityA[0] = j.optString("city", "");
+                    orgA[0] = j.optString("org", "");
+                    asnA[0] = j.optString("asn", "");
+                    tzA[0] = j.optString("timezone", "");
+                    okA[0] = ipA[0].length() > 0 && r.countryA.length() > 0;
+                    if (!okA[0]) errA[0] = "ipapi.co 返回不完整";
+                } catch (Exception e) {
+                    errA[0] = "ipapi.co 失败";
+                }
+            }
+        });
+        Thread tB = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    JSONObject j = new JSONObject(
+                            fetch("https://ipwho.is/", 9000).body);
+                    if (j.optBoolean("success", false)) {
+                        ipB[0] = j.optString("ip", "");
+                        r.countryB = j.optString("country", "");
+                        r.countryCodeB = j.optString("country_code", "");
+                        cityB[0] = j.optString("city", "");
+                        JSONObject conn = j.optJSONObject("connection");
+                        orgB[0] = conn != null ? conn.optString("isp", "") : "";
+                        if (conn != null) {
+                            long asnNum = conn.optLong("asn", 0);
+                            asnB[0] = asnNum > 0 ? "AS" + asnNum : "";
+                            typeB[0] = conn.optString("type", "");
+                        }
+                        JSONObject tz = j.optJSONObject("timezone");
+                        tzB[0] = tz != null ? tz.optString("id", "") : "";
+                        JSONObject sec = j.optJSONObject("security");
+                        if (sec != null) {
+                            proxyB[0] = sec.optBoolean("proxy", false)
+                                    || sec.optBoolean("vpn", false)
+                                    || sec.optBoolean("tor", false);
+                        }
+                        okB[0] = ipB[0].length() > 0 && r.countryB.length() > 0;
+                    }
+                    if (!okB[0]) errB[0] = "ipwho.is 返回不完整";
+                } catch (Exception e) {
+                    errB[0] = "ipwho.is 失败";
+                }
+            }
+        });
+        Thread tV4 = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String ip = fetch("https://api4.ipify.org", 7000)
+                            .body.trim();
+                    if (ip.matches("[0-9.]+")) r.ipv4 = ip;
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        Thread tV6 = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    String ip = fetch("https://api6.ipify.org", 7000)
+                            .body.trim();
+                    if (!ip.contains(":")) return; // 无 IPv6 出口,不算异常
+                    r.ipv6 = ip;
+                    try {
+                        JSONObject j = new JSONObject(fetch(
+                                "https://ipwho.is/" + ip, 9000).body);
+                        if (j.optBoolean("success", false)) {
+                            r.ipv6Country = j.optString("country", "");
+                            v6Code[0] = j.optString("country_code", "");
+                        } else {
+                            v6GeoFail[0] = true;
+                        }
+                    } catch (Exception e) {
+                        v6GeoFail[0] = true;
+                    }
+                } catch (Exception ignored) {
+                    // 无 IPv6 出口
+                }
+            }
+        });
+        Thread tMuse = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    FetchResult fr = fetchManual("https://muse.ai/",
+                            13000);
+                    r.museStatus = fr.status;
+                    r.museFinalUrl = fr.finalUrl;
+                    r.museColo = fr.colo;
+                    r.museColoCountry = coloCountry(fr.colo);
+                    String hay = (fr.finalUrl + "\n" + fr.body)
+                            .toLowerCase(Locale.US);
+                    for (String phrase : BLOCK_PHRASES) {
+                        if (hay.contains(phrase)) { r.blocked = true; break; }
+                    }
+                    // 重定向链最终主机不在 muse.ai 域内 → 分流/劫持嫌疑
+                    try {
+                        String host = new URL(fr.finalUrl).getHost()
+                                .toLowerCase(Locale.US);
+                        if (!host.equals("muse.ai")
+                                && !host.endsWith(".muse.ai")) {
+                            r.domainBlock = true;
+                            r.notes.add("muse.ai 重定向到域外主机 "
+                                    + host);
+                        }
+                    } catch (Exception ignored) {
+                    }
+                } catch (Exception e) {
+                    r.notes.add("Muse 页面请求失败");
+                }
+            }
+        });
+
+        Thread tDns = new Thread(new Runnable() {
+            @Override public void run() {
+                r.dnsChecked = true;
+                try {
+                    InetAddress[] addrs =
+                            InetAddress.getAllByName("muse.ai");
+                    r.dnsOk = addrs != null && addrs.length > 0;
+                    if (r.dnsOk) {
+                        for (InetAddress a : addrs) {
+                            String ip = a.getHostAddress();
+                            if (ip != null && ip.matches("[0-9.]+")) {
+                                r.museResolvedIp = ip;
+                                break;
+                            }
+                        }
+                        if (r.museResolvedIp.length() == 0
+                                && addrs[0].getHostAddress() != null) {
+                            r.museResolvedIp =
+                                    addrs[0].getHostAddress();
+                        }
+                        // 解析 IP 国家粗检:CDN anycast 地址,仅供参考,
+                        // 不代表出口国家,不作拦截依据
+                        if (r.museResolvedIp.length() > 0) {
+                            try {
+                                JSONObject j = new JSONObject(fetch(
+                                        "https://ipwho.is/"
+                                                + r.museResolvedIp,
+                                        7000).body);
+                                if (j.optBoolean("success", false)) {
+                                    r.museResolvedCountry = j.optString(
+                                            "country_code", "");
+                                }
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    r.dnsOk = false;
+                }
+            }
+        });
+        Thread[] threads = {tA, tB, tV4, tV6, tMuse, tDns};
+        for (Thread t : threads) t.start();
+        for (Thread t : threads) {
+            try { t.join(16000); } catch (InterruptedException ignored) {}
+        }
+
+        // 双源汇总
+        boolean sourcesDisagree = false;
+        if (okA[0] && okB[0]) {
+            String codeA = r.countryCodeA.toUpperCase(Locale.US);
+            String codeB = r.countryCodeB.toUpperCase(Locale.US);
+            if (codeA.length() > 0 && codeB.length() > 0
+                    && !codeA.equals(codeB)) {
+                sourcesDisagree = true;
+                r.notes.add("双源国家不一致(" + r.countryA + " / "
+                        + r.countryB + ")");
+            }
+        }
+        if (okA[0]) {
+            r.ip = ipA[0]; r.country = r.countryA;
+            r.countryCode = r.countryCodeA;
+            r.city = cityA[0]; r.org = orgA[0];
+            r.ipOk = true;
+            if (!okB[0]) r.notes.add(errB[0] + ",已用 ipapi.co");
+        } else if (okB[0]) {
+            r.ip = ipB[0]; r.country = r.countryB;
+            r.countryCode = r.countryCodeB;
+            r.city = cityB[0]; r.org = orgB[0];
+            r.ipOk = true;
+            r.notes.add(errA[0] + ",已用 ipwho.is");
+        } else {
+            r.notes.add("出口检测源均失败");
+        }
+
+        r.asn = asnA[0].length() > 0 ? asnA[0] : asnB[0];
+        r.connType = typeB[0];
+        r.ipTimezone = tzA[0].length() > 0 ? tzA[0] : tzB[0];
+        r.hostingSuspect = "hosting".equalsIgnoreCase(r.connType)
+                || proxyB[0];
+        if (r.hostingSuspect) {
+            r.notes.add(proxyB[0] ? "疑似代理/VPN 出口 IP"
+                    : "疑似数据中心/托管 IP");
+        }
+
+        // SIM 国家 / 设备时区(无需危险权限)
+        try {
+            TelephonyManager tm = (TelephonyManager)
+                    ctx.getSystemService(Context.TELEPHONY_SERVICE);
+            if (tm != null) {
+                String sim = tm.getSimCountryIso();
+                r.simCountry = sim != null
+                        ? sim.toUpperCase(Locale.US) : "";
+                try { r.roaming = tm.isNetworkRoaming() ? 1 : 0; }
+                catch (Exception ignored) {}
+                String simOp = tm.getSimOperator();
+                if (simOp != null && simOp.length() >= 3) {
+                    r.simMcc = simOp.substring(0, 3);
+                }
+                String netOp = tm.getNetworkOperator();
+                if (netOp != null && netOp.length() >= 3) {
+                    r.networkMcc = netOp.substring(0, 3);
+                    r.networkOperator = netOp;
+                }
+                String opName = tm.getNetworkOperatorName();
+                if (opName != null && opName.length() > 0
+                        && r.networkOperator.length() > 0) {
+                    r.networkOperator = r.networkOperator + " " + opName;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        r.deviceTimezone = TimeZone.getDefault().getID();
+        r.travelMode = travelMode(ctx);
+        if (r.roaming == 1) r.notes.add("移动网络漫游中(跳变检测放宽)");
+        if (r.travelMode) r.notes.add("差旅模式中(时区/SIM/语言不一致不警告,"
+                + "国家锁定只通知不拦截)");
+        if (r.ipTimezone.length() > 0) {
+            try {
+                long nowMs = System.currentTimeMillis();
+                int ipOff = TimeZone.getTimeZone(r.ipTimezone)
+                        .getOffset(nowMs);
+                int devOff = TimeZone.getDefault().getOffset(nowMs);
+                r.tzMismatch = Math.abs(ipOff - devOff) > 3600000;
+            } catch (Exception ignored) {
+            }
+        }
+        if (r.tzMismatch && !r.travelMode) {
+            r.notes.add("设备时区与出口时区不一致");
+        }
+        if (r.simCountry.length() > 0 && r.countryCode.length() > 0
+                && !r.simCountry.equalsIgnoreCase(r.countryCode)) {
+            r.simMismatch = true;
+            if (!r.travelMode) {
+                r.notes.add("SIM 国家(" + r.simCountry
+                        + ")与出口国家不一致");
+            }
+        }
+        if (r.dnsChecked && !r.dnsOk) r.notes.add("DNS 解析 muse.ai 失败");
+
+        // IPv4 出口与主出口不一致时,核对 v4 国家
+        if (r.ipOk && r.ipv4.length() > 0 && !r.ipv4.equals(r.ip)
+                && !r.ip.contains(":")) {
+            // 主出口是另一个 v4 地址(双栈/多出口),查 v4 国家比对
+            try {
+                JSONObject j = new JSONObject(fetch(
+                        "https://ipwho.is/" + r.ipv4, 9000).body);
+                if (j.optBoolean("success", false)) {
+                    String code = j.optString("country_code", "")
+                            .toUpperCase(Locale.US);
+                    if (code.length() > 0 && r.countryCode.length() > 0
+                            && !code.equals(r.countryCode
+                                    .toUpperCase(Locale.US))) {
+                        v4Mismatch[0] = true;
+                        r.notes.add("IPv4 出口国家与主出口不一致("
+                                + j.optString("country", "") + ")");
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // IPv6 出口国家比对
+        boolean v6Mismatch = false;
+        if (r.ipv6.length() > 0) {
+            if (v6GeoFail[0]) {
+                r.notes.add("IPv6 出口国家查询失败");
+            } else if (v6Code[0].length() > 0 && r.countryCode.length() > 0
+                    && !v6Code[0].toUpperCase(Locale.US).equals(
+                            r.countryCode.toUpperCase(Locale.US))) {
+                v6Mismatch = true;
+                r.notes.add("IPv6 出口国家与 IPv4 不一致("
+                        + r.ipv6Country + ")");
+            }
+        }
+
+        // v4:锁定国家 / 国家跳变 / 严格模式
+        SharedPreferences p = prefs(ctx);
+        r.lockCode = p.getString(KEY_LOCK_CODE, "");
+        r.lockName = p.getString(KEY_LOCK_NAME, "");
+        r.strictMode = p.getBoolean(KEY_STRICT, false);
+        r.prevAsn = p.getString(KEY_ASN, "");
+        r.prevLockDev = p.getBoolean(KEY_LOCK_DEV, false);
+        String curCode = r.countryCode.toUpperCase(Locale.US);
+        if (r.lockCode.length() > 0 && r.ipOk
+                && curCode.length() > 0
+                && !curCode.equals(r.lockCode)) {
+            if (r.travelMode) {
+                r.lockDeviationTravel = true;
+                r.notes.add("差旅模式:出口偏离锁定国家 " + r.lockCode
+                        + "→" + curCode + "(只通知不拦截)");
+            } else {
+                r.lockDeviation = true;
+                r.notes.add("出口偏离锁定国家 " + r.lockCode
+                        + "→" + curCode);
+            }
+        }
+        applyJumpLogic(ctx, r, curCode);
+        boolean warnBlock = r.strictMode && (r.hostingSuspect
+                || (!r.travelMode && (r.tzMismatch || r.simMismatch)));
+        if (warnBlock) r.notes.add("严格模式:环境警告按黄灯拦截");
+
+        // ---- v7:VPN 隧道 / 语言 / 系统代理 / ASN 突变 / colo 核对 ----
+        r.requireVpn = p.getBoolean(KEY_REQUIRE_VPN, false);
+        r.vpnBaselineSeen = p.getBoolean(KEY_VPN_BASELINE, false)
+                || r.vpnTransport;
+        r.prevVpnDown = p.getBoolean(KEY_VPN_DOWN, false);
+        r.vpnDown = r.requireVpn && r.hasNetwork && !r.vpnTransport;
+        if (r.vpnDown) {
+            r.notes.add("隧道已断开(要求 VPN 在线,当前直连)");
+        } else if (!r.requireVpn && r.vpnBaselineSeen
+                && r.hasNetwork && !r.vpnTransport) {
+            r.notes.add("当前未走 VPN 隧道(平时走 VPN;"
+                    + "路由器侧代理可忽略,可开「要求 VPN」拦截)");
+        }
+        // 系统语言与出口国家常用语言
+        Locale loc = Locale.getDefault();
+        r.localeTag = loc.toLanguageTag();
+        r.localeMismatch = !r.travelMode
+                && localeMismatch(loc.getLanguage(), curCode);
+        if (r.localeMismatch) {
+            r.notes.add("系统语言(" + r.localeTag
+                    + ")与出口国家常用语言明显不符");
+        }
+        if (r.systemProxy.length() > 0) {
+            r.notes.add("检测到系统代理 " + r.systemProxy
+                    + "(确认与预期出口一致)");
+        }
+        // ASN/IP 类型突变:hosting 与非 hosting 互变
+        r.prevConnType = p.getString(KEY_CONN_TYPE, "");
+        if (r.prevConnType.length() > 0 && r.connType.length() > 0
+                && isHostingType(r.prevConnType)
+                        != isHostingType(r.connType)) {
+            r.asnTypeMutation = true;
+            r.notes.add("出口 IP 类型突变 " + r.prevConnType
+                    + "→" + r.connType);
+        }
+        // 突变与国家跳变联动加权:两者叠加才拦截,单独突变只告警
+        r.mutationBlock = r.asnTypeMutation
+                && (r.jumpHold || r.jumps24h > 0);
+        if (r.mutationBlock) {
+            r.notes.add("IP 类型突变叠加国家跳变,按黄灯拦截");
+        }
+        // cf-ray colo 在不支持地区而出口结论支持 → 分流嫌疑,黄灯
+        if (r.museColoCountry.length() > 0
+                && isUnsupportedColo(r.museColoCountry)
+                && !isUnsupportedColo(curCode)) {
+            r.domainBlock = true;
+            r.notes.add("muse.ai 连接落点机房 " + r.museColo
+                    + "(" + r.museColoCountry
+                    + ")与出口国家不一致,疑似分流");
+        } else if (r.museColoCountry.length() > 0
+                && curCode.length() > 0
+                && !r.museColoCountry.equals(curCode)) {
+            r.notes.add("muse.ai 机房 " + r.museColo + "("
+                    + r.museColoCountry + ")与出口国家不同"
+                    + "(CDN 就近调度常见,仅提示)");
+        }
+
+        if (r.blocked || r.lockDeviation) {
+            r.state = STATE_RED;
+        } else if (r.ipOk
+                && r.museStatus >= 200 && r.museStatus < 400
+                && r.hasNetwork && r.networkValidated
+                && !sourcesDisagree && !v6Mismatch && !v4Mismatch[0]
+                && !v6GeoFail[0] && !r.jumpHold && !warnBlock
+                && !r.vpnDown && !r.domainBlock && !r.mutationBlock
+                && (!r.dnsChecked || r.dnsOk)) {
+            r.state = STATE_GREEN;
+        } else {
+            r.state = STATE_YELLOW;
+            if (r.museStatus >= 400) {
+                r.notes.add("Muse 页面状态 " + r.museStatus);
+            }
+        }
+        return r;
+    }
+
+    /** 国家跳变:1h 内 ≥2 个国家→hold;连续 2 次(间隔≥1 分钟)一致恢复。 */
+    private static void applyJumpLogic(Context ctx, Result r,
+                                       String curCode) {
+        SharedPreferences p = prefs(ctx);
+        long now = System.currentTimeMillis();
+        Set<String> codes1h = new HashSet<String>();
+        int jumps = 0;
+        String prevCode = "";
+        String history = p.getString(KEY_HISTORY, "");
+        List<String[]> entries = new ArrayList<String[]>();
+        if (history != null && history.length() > 0) {
+            for (String line : history.split("\n")) {
+                String[] f = line.split("\\|", -1);
+                if (f.length >= 7) entries.add(f); // v4 格式含 code|epoch
+            }
+        }
+        // entries 新→旧;统计 24h 跳变与 1h 国家集合
+        for (int i = entries.size() - 1; i >= 0; i--) {
+            String[] f = entries.get(i);
+            long ts;
+            try { ts = Long.parseLong(f[6]); }
+            catch (Exception e) { continue; }
+            String code = f[5].toUpperCase(Locale.US);
+            if (code.length() == 0) continue;
+            if (now - ts <= 24L * 3600 * 1000) {
+                if (prevCode.length() > 0 && !code.equals(prevCode)) {
+                    jumps++;
+                }
+                prevCode = code;
+            }
+            if (now - ts <= 3600000) codes1h.add(code);
+        }
+        if (curCode.length() > 0) {
+            codes1h.add(curCode);
+            if (prevCode.length() > 0 && !curCode.equals(prevCode)) {
+                jumps++;
+            }
+        }
+        r.jumps24h = jumps;
+
+        // 最近一条历史的国家与时间:只有刚发生跳变才新触发,
+        // 避免 hold 解除后被 1 小时窗口内的旧记录反复触发
+        String lastCode = "";
+        long lastTs = 0;
+        if (!entries.isEmpty()) {
+            String[] f = entries.get(0);
+            lastCode = f[5].toUpperCase(Locale.US);
+            try { lastTs = Long.parseLong(f[6]); }
+            catch (Exception ignored) {}
+        }
+        boolean recentJump = curCode.length() > 0
+                && lastCode.length() > 0 && !curCode.equals(lastCode)
+                && now - lastTs <= 3600000;
+        boolean hold = p.getBoolean(KEY_JUMP_HOLD, false);
+        // v8 同 ASN 豁免:运营商网关池国家变化只通知不拦截;
+        // 漫游时同 ASN 或同运营商(MCC-MNC)均豁免
+        if (recentJump && !entries.isEmpty()) {
+            String[] lf = entries.get(0);
+            String lastAsn = lf.length > 7 ? lf[7] : "";
+            String lastOp = lf.length > 9 ? lf[9] : "";
+            boolean sameAsn = r.asn.length() > 0
+                    && r.asn.equals(lastAsn);
+            boolean sameOp = r.networkOperator.length() > 0
+                    && lastOp.length() > 0
+                    && r.networkOperator.split(" ")[0]
+                            .equals(lastOp.split(" ")[0]);
+            if (sameAsn || (r.roaming == 1 && sameOp)) {
+                r.jumpExempt = true;
+                r.jumpExemptReason = lastCode + "→" + curCode
+                        + (sameAsn ? "，同 ASN " + r.asn
+                                : "，漫游同运营商 " + r.networkOperator);
+                r.notes.add("国家变化已豁免(" + r.jumpExemptReason
+                        + ",只通知不拦截)");
+                recentJump = false;
+                if (hold) {
+                    hold = false;
+                    p.edit().putBoolean(KEY_JUMP_HOLD, false)
+                            .putInt(KEY_STABLE_COUNT, 0).apply();
+                }
+            }
+        }
+        if (recentJump && codes1h.size() >= 2 && !hold) {
+            hold = true;
+            r.jumpNew = true;
+            p.edit().putBoolean(KEY_JUMP_HOLD, true)
+                    .putString(KEY_STABLE_CODE, curCode)
+                    .putInt(KEY_STABLE_COUNT, 1)
+                    .putLong(KEY_STABLE_MS, now).apply();
+            r.notes.add("1 小时内出口国家跳变(" + codes1h.size()
+                    + " 个国家)");
+        } else if (hold && curCode.length() > 0) {
+            String stable = p.getString(KEY_STABLE_CODE, "");
+            int count = p.getInt(KEY_STABLE_COUNT, 0);
+            long stableMs = p.getLong(KEY_STABLE_MS, 0);
+            if (!curCode.equals(stable)) {
+                p.edit().putString(KEY_STABLE_CODE, curCode)
+                        .putInt(KEY_STABLE_COUNT, 1)
+                        .putLong(KEY_STABLE_MS, now).apply();
+                r.notes.add("出口国家仍在跳变,等待稳定");
+            } else if (now - stableMs >= 60000) {
+                count++;
+                if (count >= 2) {
+                    hold = false;
+                    p.edit().putBoolean(KEY_JUMP_HOLD, false)
+                            .putInt(KEY_STABLE_COUNT, 0).apply();
+                    r.notes.add("出口国家已稳定,跳变拦截解除");
+                } else {
+                    p.edit().putInt(KEY_STABLE_COUNT, count)
+                            .putLong(KEY_STABLE_MS, now).apply();
+                    r.notes.add("出口国家稳定确认中(" + count + "/2)");
+                }
+            } else {
+                r.notes.add("出口国家跳变拦截中,等待下一次确认");
+            }
+        }
+        r.jumpHold = hold;
+    }
+
+    public static String lockCode(Context ctx) {
+        return prefs(ctx).getString(KEY_LOCK_CODE, "");
+    }
+
+    public static String lockName(Context ctx) {
+        return prefs(ctx).getString(KEY_LOCK_NAME, "");
+    }
+
+    public static void setLock(Context ctx, String code, String name) {
+        prefs(ctx).edit().putString(KEY_LOCK_CODE, code)
+                .putString(KEY_LOCK_NAME, name).apply();
+    }
+
+    public static boolean strictMode(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_STRICT, false);
+    }
+
+    public static void setStrictMode(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_STRICT, on).apply();
+    }
+
+    public static boolean requireVpn(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_REQUIRE_VPN, false);
+    }
+
+    public static void setRequireVpn(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_REQUIRE_VPN, on).apply();
+    }
+
+    /** v10 打开 Muse 优先方式:false=Muse 应用优先(默认),true=Chrome 优先。 */
+    public static boolean openChromeFirst(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_OPEN_CHROME_FIRST, false);
+    }
+
+    public static void setOpenChromeFirst(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_OPEN_CHROME_FIRST, on).apply();
+    }
+
+    /** v11 手动指定的 Muse 应用包名(空=未指定,走自动识别)。 */
+    public static String manualMusePkg(Context ctx) {
+        return prefs(ctx).getString(KEY_MUSE_PKG, "");
+    }
+
+    public static void setManualMusePkg(Context ctx, String pkg) {
+        prefs(ctx).edit().putString(KEY_MUSE_PKG,
+                pkg == null ? "" : pkg).apply();
+    }
+
+    /** v12 打开前实时复检:默认开,点「打开 Muse」先全新检测。 */
+    public static boolean openRecheck(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_OPEN_RECHECK, true);
+    }
+
+    public static void setOpenRecheck(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_OPEN_RECHECK, on).apply();
+    }
+
+    /** v12 前台加密监测:默认开,目标在前台时每 30 秒检测。 */
+    public static boolean fastMonitor(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_FAST_MONITOR, true);
+    }
+
+    public static void setFastMonitor(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_FAST_MONITOR, on).apply();
+    }
+
+    /** v13 息屏自动关闭 Muse:默认开,息屏即强停全部拦截目标。 */
+    public static boolean screenOffStop(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SCREEN_OFF_STOP, true);
+    }
+
+    public static void setScreenOffStop(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_SCREEN_OFF_STOP, on).apply();
+    }
+
+    private static boolean isHostingType(String type) {
+        return "hosting".equalsIgnoreCase(type);
+    }
+
+    /** colo 国家是否属常见不支持地区(仅用于分流嫌疑判断)。 */
+    private static boolean isUnsupportedColo(String code) {
+        return "CN".equals(code) || "HK".equals(code)
+                || "MO".equals(code);
+    }
+
+    /** 出口国家常用语言粗表;不在表内不判断。 */
+    private static boolean localeMismatch(String lang, String code) {
+        if (lang == null || code == null || code.length() == 0) {
+            return false;
+        }
+        String langs;
+        if ("JP".equals(code)) langs = "ja";
+        else if ("KR".equals(code)) langs = "ko";
+        else if ("CN".equals(code) || "TW".equals(code)
+                || "HK".equals(code) || "MO".equals(code)) langs = "zh";
+        else if ("SG".equals(code)) langs = "en,zh,ms,ta";
+        else if ("US".equals(code) || "GB".equals(code)
+                || "AU".equals(code) || "CA".equals(code)
+                || "NZ".equals(code) || "IE".equals(code)) langs = "en";
+        else if ("DE".equals(code) || "AT".equals(code)
+                || "CH".equals(code)) langs = "de,fr,it";
+        else if ("FR".equals(code) || "BE".equals(code)) langs = "fr,nl";
+        else if ("NL".equals(code)) langs = "nl,en";
+        else if ("IN".equals(code)) langs = "en,hi";
+        else return false;
+        for (String l : langs.split(",")) {
+            if (l.equals(lang)) return false;
+        }
+        return true;
+    }
+
+    /** Cloudflare 机房代码→国家粗表(常见亚太/欧美);未知返回空。 */
+    private static String coloCountry(String colo) {
+        if (colo == null || colo.length() == 0) return "";
+        String[][] map = {
+            {"NRT", "JP"}, {"KIX", "JP"}, {"HND", "JP"},
+            {"SIN", "SG"}, {"HKG", "HK"}, {"TPE", "TW"},
+            {"ICN", "KR"}, {"PVG", "CN"}, {"PEK", "CN"},
+            {"CAN", "CN"}, {"SZX", "CN"}, {"MFM", "MO"},
+            {"BKK", "TH"}, {"KUL", "MY"}, {"CGK", "ID"},
+            {"MNL", "PH"}, {"HAN", "VN"}, {"SGN", "VN"},
+            {"DEL", "IN"}, {"BOM", "IN"}, {"SYD", "AU"},
+            {"MEL", "AU"}, {"LAX", "US"}, {"SFO", "US"},
+            {"SEA", "US"}, {"ORD", "US"}, {"DFW", "US"},
+            {"IAD", "US"}, {"EWR", "US"}, {"JFK", "US"},
+            {"YYZ", "CA"}, {"YVR", "CA"}, {"LHR", "GB"},
+            {"FRA", "DE"}, {"CDG", "FR"}, {"AMS", "NL"},
+            {"ZRH", "CH"}, {"MAD", "ES"}, {"MXP", "IT"},
+            {"ARN", "SE"}, {"WAW", "PL"}, {"PRG", "CZ"},
+        };
+        for (String[] e : map) {
+            if (e[0].equals(colo)) return e[1];
+        }
+        return "";
+    }
+
+    private static class FetchResult {
+        int status;
+        String body = "";
+        String finalUrl = "";
+        String colo = ""; // cf-ray 机房代码
+    }
+
+    /**
+     * 手动跟随重定向(最多 5 跳),记录最终 URL 与 cf-ray 机房,
+     * 用于核对 muse.ai 连接落点与出口结论是否一致(分流检测)。
+     * 注:应用层只能看到响应头与重定向链,看不到浏览器 WebRTC 泄漏。
+     */
+    private static FetchResult fetchManual(String urlStr, int timeoutMs)
+            throws Exception {
+        String current = urlStr;
+        for (int hop = 0; hop <= 5; hop++) {
+            HttpURLConnection conn = (HttpURLConnection)
+                    new URL(current).openConnection();
+            conn.setConnectTimeout(timeoutMs);
+            conn.setReadTimeout(timeoutMs);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent",
+                    "Mozilla/5.0 (Linux; Android) MuseRegionCheck/9.0");
+            conn.setRequestProperty("Accept-Language",
+                    "zh-CN,zh;q=0.9,en;q=0.8");
+            try {
+                int status = conn.getResponseCode();
+                String ray = conn.getHeaderField("cf-ray");
+                String colo = "";
+                if (ray != null && ray.contains("-")) {
+                    colo = ray.substring(ray.lastIndexOf('-') + 1)
+                            .trim().toUpperCase(Locale.US);
+                }
+                if (status >= 300 && status < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc != null && loc.length() > 0 && hop < 5) {
+                        current = new URL(new URL(current), loc)
+                                .toString();
+                        continue;
+                    }
+                }
+                FetchResult fr = new FetchResult();
+                fr.status = status;
+                fr.finalUrl = current;
+                fr.colo = colo;
+                InputStream in = status >= 400
+                        ? conn.getErrorStream() : conn.getInputStream();
+                StringBuilder sb = new StringBuilder();
+                if (in != null) {
+                    BufferedReader br = new BufferedReader(
+                            new InputStreamReader(in, "UTF-8"));
+                    char[] buf = new char[8192];
+                    int n;
+                    while ((n = br.read(buf)) > 0
+                            && sb.length() < 300000) {
+                        sb.append(buf, 0, n);
+                    }
+                    br.close();
+                }
+                fr.body = sb.toString();
+                return fr;
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new Exception("重定向次数过多");
+    }
+
+    private static FetchResult fetch(String urlStr, int timeoutMs)
+            throws Exception {
+        HttpURLConnection conn = (HttpURLConnection)
+                new URL(urlStr).openConnection();
+        conn.setConnectTimeout(timeoutMs);
+        conn.setReadTimeout(timeoutMs);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Linux; Android) MuseRegionCheck/9.0");
+        conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8");
+        FetchResult fr = new FetchResult();
+        try {
+            fr.status = conn.getResponseCode();
+            fr.finalUrl = conn.getURL().toString();
+            InputStream in = fr.status >= 400
+                    ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder sb = new StringBuilder();
+            if (in != null) {
+                BufferedReader br = new BufferedReader(
+                        new InputStreamReader(in, "UTF-8"));
+                char[] buf = new char[8192];
+                int n;
+                while ((n = br.read(buf)) > 0 && sb.length() < 300000) {
+                    sb.append(buf, 0, n);
+                }
+                br.close();
+            }
+            fr.body = sb.toString();
+        } finally {
+            conn.disconnect();
+        }
+        return fr;
+    }
+
+    public static SharedPreferences prefs(Context ctx) {
+        return ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /** 保存结论与历史,供无障碍服务/主界面读取;返回保存前的旧状态。 */
+    public static int saveResult(Context ctx, Result r) {
+        SharedPreferences p = prefs(ctx);
+        int old = p.getInt(KEY_STATE, STATE_YELLOW);
+        long now = r.checkedAt > 0 ? r.checkedAt : System.currentTimeMillis();
+
+        // 历史:最近 20 条,30 秒内同状态同 IP 去重
+        String history = p.getString(KEY_HISTORY, "");
+        String entry = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.CHINA)
+                .format(new Date(now))
+                + "|" + r.state
+                + "|" + (r.country.length() > 0 ? r.country : "未知")
+                + "|" + maskIp(r.ip)
+                + "|" + r.notesText()
+                + "|" + r.countryCode.toUpperCase(Locale.US)
+                + "|" + now
+                + "|" + r.asn
+                + "|" + r.connType
+                + "|" + r.networkOperator.replace("|", " ");
+        List<String> lines = new ArrayList<String>();
+        if (history != null && history.length() > 0) {
+            for (String line : history.split("\n")) {
+                if (line.length() > 0) lines.add(line);
+            }
+        }
+        boolean dup = false;
+        if (!lines.isEmpty()) {
+            String[] last = lines.get(0).split("\\|", -1);
+            String[] cur = entry.split("\\|", -1);
+            // 同分钟同状态同脱敏 IP 视为重复
+            if (last.length >= 4 && cur.length >= 4
+                    && last[0].substring(0, Math.min(11, last[0].length()))
+                            .equals(cur[0].substring(0,
+                                    Math.min(11, cur[0].length())))
+                    && last[1].equals(cur[1]) && last[3].equals(cur[3])) {
+                dup = true;
+            }
+        }
+        if (!dup) lines.add(0, entry);
+        while (lines.size() > HISTORY_MAX) lines.remove(lines.size() - 1);
+        StringBuilder hb = new StringBuilder();
+        for (String line : lines) {
+            if (hb.length() > 0) hb.append("\n");
+            hb.append(line);
+        }
+
+        p.edit()
+                .putInt(KEY_STATE, r.state)
+                .putString(KEY_STATE_TEXT, r.residentText())
+                .putString(KEY_COUNTRY, r.country)
+                .putString(KEY_COUNTRY_CODE,
+                        r.countryCode.toUpperCase(Locale.US))
+                .putLong(KEY_LAST_CHECK, now)
+                .putBoolean(KEY_HAS_STATE, true)
+                .putString(KEY_HISTORY, hb.toString())
+                .putString(KEY_ASN, r.asn.length() > 0 ? r.asn
+                        : p.getString(KEY_ASN, ""))
+                .putBoolean(KEY_LOCK_DEV, r.lockDeviation)
+                .putBoolean(KEY_VPN_DOWN, r.vpnDown)
+                .putBoolean(KEY_VPN_BASELINE,
+                        r.vpnBaselineSeen)
+                .putString(KEY_CONN_TYPE, r.connType.length() > 0
+                        ? r.connType
+                        : p.getString(KEY_CONN_TYPE, ""))
+                .apply();
+        return old;
+    }
+
+    public static String maskIp(String ip) {
+        if (ip == null || ip.length() == 0) return "未知";
+        if (ip.contains(":")) {
+            String[] parts = ip.split(":");
+            String head = parts.length >= 2
+                    ? parts[0] + ":" + parts[1] : parts[0];
+            return head + ":*::*";
+        }
+        String[] parts = ip.split("\\.");
+        if (parts.length == 4) return parts[0] + "." + parts[1] + ".*.*";
+        return ip;
+    }
+
+    public static int currentState(Context ctx) {
+        return prefs(ctx).getInt(KEY_STATE, STATE_YELLOW);
+    }
+
+    public static boolean isStale(Context ctx) {
+        long last = prefs(ctx).getLong(KEY_LAST_CHECK, 0);
+        return last == 0 || System.currentTimeMillis() - last > FRESH_MS;
+    }
+
+    /** 有效状态:过期默认按黄色(fail-closed);软过期超 30 分钟且
+     *  上次结论绿时放行(用户二次确认开启,风险自担)。 */
+    public static int effectiveState(Context ctx) {
+        if (isStale(ctx)) {
+            if (isSoftStaleRelease(ctx)) return STATE_GREEN;
+            return STATE_YELLOW;
+        }
+        return currentState(ctx);
+    }
+
+    public static boolean softStale(Context ctx) {
+        return prefs(ctx).getBoolean(KEY_SOFT_STALE, false);
+    }
+
+    public static void setSoftStale(Context ctx, boolean on) {
+        prefs(ctx).edit().putBoolean(KEY_SOFT_STALE, on).apply();
+    }
+
+    /** 软过期放行条件:已开启、上次绿、过期超过 30 分钟仍无新结果。 */
+    public static boolean isSoftStaleRelease(Context ctx) {
+        if (!softStale(ctx)) return false;
+        if (currentState(ctx) != STATE_GREEN) return false;
+        long last = prefs(ctx).getLong(KEY_LAST_CHECK, 0);
+        return last > 0
+                && System.currentTimeMillis() - last
+                        > SOFT_STALE_RELEASE_MS;
+    }
+
+    // ---- v8 差旅模式(24 小时,到期自动关闭) ----
+    public static boolean travelMode(Context ctx) {
+        long until = prefs(ctx).getLong(KEY_TRAVEL_UNTIL, 0);
+        if (until <= 0) return false;
+        if (System.currentTimeMillis() > until) {
+            prefs(ctx).edit().putLong(KEY_TRAVEL_UNTIL, 0).apply();
+            addHistoryEvent(ctx, "差旅模式到期自动关闭");
+            if (!NetAccess.monitorOnly(ctx)) Notifications.info(ctx, "差旅模式已到期关闭",
+                    "国家锁定与环境警告恢复正常拦截/提示。");
+            return false;
+        }
+        return true;
+    }
+
+    public static long travelUntil(Context ctx) {
+        return travelMode(ctx)
+                ? prefs(ctx).getLong(KEY_TRAVEL_UNTIL, 0) : 0;
+    }
+
+    public static void setTravelMode(Context ctx, boolean on) {
+        prefs(ctx).edit().putLong(KEY_TRAVEL_UNTIL,
+                on ? System.currentTimeMillis() + 24L * 3600 * 1000 : 0)
+                .apply();
+        addHistoryEvent(ctx, on ? "差旅模式开启(24 小时)"
+                : "差旅模式手动关闭");
+    }
+
+    /** 把事件写入检测历史(差旅开关等)。 */
+    public static void addHistoryEvent(Context ctx, String text) {
+        SharedPreferences p = prefs(ctx);
+        long now = System.currentTimeMillis();
+        String entry = new SimpleDateFormat("MM-dd HH:mm:ss",
+                Locale.CHINA).format(new Date(now))
+                + "|" + currentState(ctx) + "|事件|-|"
+                + text.replace("|", " ").replace("\n", " ")
+                + "|" + p.getString(KEY_COUNTRY_CODE, "")
+                + "|" + now + "|" + p.getString(KEY_ASN, "") + "||";
+        String history = p.getString(KEY_HISTORY, "");
+        StringBuilder hb = new StringBuilder(entry);
+        int count = 1;
+        if (history != null && history.length() > 0) {
+            for (String line : history.split("\n")) {
+                if (count >= HISTORY_MAX) break;
+                if (line.length() > 0) {
+                    hb.append("\n").append(line);
+                    count++;
+                }
+            }
+        }
+        p.edit().putString(KEY_HISTORY, hb.toString()).apply();
+    }
+
+    // ---- v8 拦截记录(原因可观测 + 误报标记) ----
+    public static void recordBlock(Context ctx, String trigger,
+                                   String pkg) {
+        SharedPreferences p = prefs(ctx);
+        long now = System.currentTimeMillis();
+        String entry = now + "|"
+                + trigger.replace("|", " ").replace("\n", " ")
+                + "|" + p.getString(KEY_COUNTRY_CODE, "")
+                + "|" + p.getString(KEY_ASN, "")
+                + "|" + (pkg != null ? pkg : "") + "|0";
+        String log = p.getString(KEY_BLOCK_LOG, "");
+        StringBuilder sb = new StringBuilder(entry);
+        int count = 1;
+        if (log != null && log.length() > 0) {
+            for (String line : log.split("\n")) {
+                if (count >= 100) break;
+                if (line.length() > 0) {
+                    sb.append("\n").append(line);
+                    count++;
+                }
+            }
+        }
+        p.edit().putString(KEY_BLOCK_LOG, sb.toString()).apply();
+    }
+
+    /** 拦截记录行(新→旧):epoch|触发项|国家|ASN|包名|误报0/1 */
+    public static List<String[]> blockLog(Context ctx) {
+        List<String[]> out = new ArrayList<String[]>();
+        String log = prefs(ctx).getString(KEY_BLOCK_LOG, "");
+        if (log != null && log.length() > 0) {
+            for (String line : log.split("\n")) {
+                String[] f = line.split("\\|", -1);
+                if (f.length >= 6) out.add(f);
+            }
+        }
+        return out;
+    }
+
+    public static void markBlockFalsePositive(Context ctx, int index) {
+        List<String[]> rows = blockLog(ctx);
+        if (index < 0 || index >= rows.size()) return;
+        rows.get(index)[5] = "1";
+        StringBuilder sb = new StringBuilder();
+        for (String[] f : rows) {
+            if (sb.length() > 0) sb.append("\n");
+            for (int i = 0; i < f.length; i++) {
+                if (i > 0) sb.append("|");
+                sb.append(f[i]);
+            }
+        }
+        prefs(ctx).edit().putString(KEY_BLOCK_LOG, sb.toString()).apply();
+    }
+
+    public static String blockLogText(Context ctx) {
+        List<String[]> rows = blockLog(ctx);
+        if (rows.isEmpty()) return "暂无拦截记录";
+        StringBuilder sb = new StringBuilder();
+        for (String[] f : rows) {
+            long ts = 0;
+            try { ts = Long.parseLong(f[0]); } catch (Exception ignored) {}
+            sb.append(new SimpleDateFormat("MM-dd HH:mm:ss",
+                    Locale.CHINA).format(new Date(ts)))
+                    .append(" ").append(f[1])
+                    .append(" 国家:").append(f[2].length() > 0 ? f[2] : "未知")
+                    .append(" ASN:").append(f[3].length() > 0 ? f[3] : "未知")
+                    .append(" 应用:").append(f[4])
+                    .append("1".equals(f[5]) ? " [误报]" : "")
+                    .append("\n");
+        }
+        return sb.toString().trim();
+    }
+
+    /** 多目标集合;首次调用时把 v2 单目标迁移进来。 */
+    public static Set<String> getTargets(Context ctx) {
+        SharedPreferences p = prefs(ctx);
+        Set<String> set = p.getStringSet(KEY_TARGETS, null);
+        if (set == null) {
+            set = new HashSet<String>();
+            String old = p.getString(KEY_TARGET_PKG, "");
+            if (old != null && old.length() > 0) set.add(old);
+            p.edit().putStringSet(KEY_TARGETS, new HashSet<String>(set))
+                    .apply();
+        }
+        return new HashSet<String>(set);
+    }
+
+    public static void setTargets(Context ctx, Set<String> targets) {
+        prefs(ctx).edit()
+                .putStringSet(KEY_TARGETS, new HashSet<String>(targets))
+                .apply();
+    }
+
+    public static String historyText(Context ctx) {
+        String history = prefs(ctx).getString(KEY_HISTORY, "");
+        if (history == null || history.length() == 0) return "暂无检测记录";
+        StringBuilder sb = new StringBuilder();
+        int shown = 0;
+        for (String line : history.split("\n")) {
+            if (shown >= 20) break;
+            shown++;
+            String[] f = line.split("\\|", -1);
+            if (f.length < 4) continue;
+            int st;
+            try { st = Integer.parseInt(f[1]); }
+            catch (Exception e) { st = STATE_YELLOW; }
+            String dot = st == STATE_GREEN ? "🟢"
+                    : st == STATE_RED ? "🔴" : "🟡";
+            sb.append(f[0]).append(" ").append(dot).append(" ")
+                    .append(f[2]).append(" ").append(f[3]);
+            if (f.length >= 5 && f[4].length() > 0) {
+                sb.append(" · ").append(f[4]);
+            }
+            sb.append("\n");
+        }
+        return sb.toString().trim();
+    }
+}
