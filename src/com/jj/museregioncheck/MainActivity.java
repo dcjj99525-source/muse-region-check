@@ -575,7 +575,8 @@ public class MainActivity extends Activity {
                 + "划掉后台后靠无障碍锚点+周期任务+闹钟兜底恢复;"
                 + "但「强行停止」后任何应用都无法自启,必须手动打开一次。\n"
                 + "打开前实时复检:点「打开 Muse」先全新检测几秒,绿灯才启动;"
-                + "前台加密监测:Muse 在前台时每 30 秒检测一次(网络变化立即检),"
+                + "前台加密监测:Muse 在前台时每 30 秒轻量探测(Cloudflare+"
+                + "muse.ai,异常立即全量复检;全量三源每 5 分钟或 IP/网络变化时,"
                 + "出错立即关闭 Muse,离开前台恢复 5 分钟一次——加密只在用 "
                 + "Muse 期间,耗电/流量略增。\n"
                 + "HyperOS 补充:关闭「锁屏后清理内存」、允许「后台弹出界面」;"
@@ -1083,7 +1084,7 @@ public class MainActivity extends Activity {
     /**
      * v12 打开前实时复检:强制全新检测(不搭旧检测的车),
      * 绿灯才启动 Muse/Chrome;红/黄不启动并显示原因;
-     * 15 秒无结果按黄灯处理不启动(迟到结论只更新界面)。
+     * 超时(底层 deadline+2 秒)无结果按黄灯处理不启动(迟到结论只更新界面)。
      */
     private void openWithRecheck() {
         if (checking) {
@@ -1107,14 +1108,15 @@ public class MainActivity extends Activity {
                 recheckButton.setEnabled(true);
                 openButton.setEnabled(false);
                 statusView.setTextColor(Color.rgb(230, 150, 0));
-                statusView.setText("🟡 实时检查超时(15 秒),"
+                statusView.setText("🟡 实时检查超时(18 秒),"
                         + "按黄灯处理,未打开 Muse");
                 Toast.makeText(MainActivity.this,
                         "实时检查超时,未打开 Muse;网络恢复后重试",
                         Toast.LENGTH_LONG).show();
             }
         };
-        handler.postDelayed(timeout, 15000);
+        handler.postDelayed(timeout,
+                RegionChecker.OPEN_RECHECK_TIMEOUT_MS);
         RegionChecker.asyncFreshCheck(this,
                 new RegionChecker.Callback() {
                     @Override
@@ -1377,9 +1379,9 @@ public class MainActivity extends Activity {
                     + "请点「选择 Muse 应用」手动指定";
         }
         how += "\n监测模式:" + (RegionCheckService.isFastMode()
-                ? "⚡ 前台加密监测中(每 30 秒检测)"
+                ? "⚡ 前台加密监测中(每 30 秒轻量探测,5 分钟全量)"
                 : RegionChecker.fastMonitor(this)
-                        ? "常规(每 5 分钟;Muse 前台时自动加密到 30 秒)"
+                        ? "常规(每 5 分钟全量;Muse 前台时 30 秒轻量探测)"
                         : "常规(每 5 分钟,加密监测已关)")
                 + (RegionChecker.openRecheck(this)
                         ? ";打开前实时检查:开"
@@ -2450,14 +2452,14 @@ public class MainActivity extends Activity {
         items.add(RegionChecker.openRecheck(this)
                 ? new CheckItem(0,
                         "打开前实时检查:开(点打开先全新检测,绿灯才启动,"
-                                + "15 秒超时按黄灯不打开)",
+                                + "18 秒超时按黄灯不打开)",
                         ACT_NONE)
                 : new CheckItem(1,
                         "打开前实时检查:关(按缓存结论打开)",
                         ACT_NONE));
         items.add(RegionChecker.fastMonitor(this)
                 ? new CheckItem(0,
-                        "前台加密监测:开(Muse 前台每 30 秒检测,"
+                        "前台加密监测:开(Muse 前台每 30 秒轻量探测+5 分钟全量,"
                                 + "出错立即关闭;离开恢复 5 分钟)",
                         ACT_NONE)
                 : new CheckItem(1,

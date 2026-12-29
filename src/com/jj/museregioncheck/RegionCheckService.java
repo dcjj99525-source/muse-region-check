@@ -17,8 +17,10 @@ import android.os.UserManager;
 
 /**
  * 常驻前台服务 v5:每 5 分钟检测,网络切换/解锁屏幕立即重检(10 秒防抖);
- * v12 目标应用在前台且「前台加密监测」开启时切快速模式(每 30 秒检测,
- * 网络变化立即检测),目标离开前台恢复 5 分钟。加密仅在目标前台时,
+ * v12 目标应用在前台且「前台加密监测」开启时切快速模式(每 30 秒
+ * 轻量探测、5 分钟全量,网络变化立即全量),目标离开前台恢复 5 分钟。
+ * v20 轻量探测只测 Cloudflare trace+muse.ai,异常立即全量复检,
+ * 避免 30 秒全量轮询触发 IP 源限流。加密仅在目标前台时,
  * 耗电/流量只在用 Muse 期间略增。
  * 常驻通知显示结论+国家+上次检测时间。变红/恢复绿通知由
  * RegionChecker.handleTransition 统一发送。
@@ -56,7 +58,8 @@ public class RegionCheckService extends Service {
     private final Runnable periodic = new Runnable() {
         @Override public void run() {
             if (!running) return;
-            triggerCheck(false);
+            if (fastMode) triggerFastTick();
+            else triggerCheck(false);
             handler.postDelayed(this,
                     fastMode ? FAST_INTERVAL_MS : INTERVAL_MS);
         }
@@ -232,7 +235,14 @@ public class RegionCheckService extends Service {
             filter.addAction(Intent.ACTION_USER_UNLOCKED);
             filter.addAction(Intent.ACTION_SCREEN_OFF);
             filter.addAction(Intent.ACTION_SCREEN_ON);
-            registerReceiver(unlockReceiver, filter);
+            // v20 显式标志:均为系统受保护广播,NOT_EXPORTED
+            // 不影响接收,杜绝其他应用伪造投递
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(unlockReceiver, filter,
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(unlockReceiver, filter);
+            }
         } catch (Exception ignored) {
         }
     }
@@ -322,6 +332,26 @@ public class RegionCheckService extends Service {
                 });
     }
 
+    /** v20 快速模式 tick:轻量探测/到期全量由 RegionChecker 决策。 */
+    private void triggerFastTick() {
+        if (!running) return;
+        CacheGuide.onMonitoringTick(this);
+        if (!userUnlocked()) return;
+        KeepAlive.heartbeat(this, "service");
+        long now = System.currentTimeMillis();
+        if (now - lastTriggerMs < 10000) return;
+        if (RegionChecker.isChecking()) return;
+        lastTriggerMs = now;
+        RegionChecker.asyncFastTick(this,
+                new RegionChecker.Callback() {
+                    @Override
+                    public void onResult(RegionChecker.Result r,
+                                         int oldState) {
+                        updateResident(r.residentText());
+                    }
+                });
+    }
+
     /** v15 模式切换后刷新常驻通知(显示仅监测标注)。 */
     public static void refreshResident(Context ctx) {
         RegionCheckService s = instance;
@@ -337,7 +367,7 @@ public class RegionCheckService extends Service {
             text = text + "\n🔕 Muse 联网已关，仅监测不提醒";
         }
         if (fastMode) {
-            text = text + "\n⚡ 前台加密监测中(每 30 秒检测)";
+            text = text + "\n⚡ 前台加密监测中(30 秒轻量探测,5 分钟全量)";
         }
         NotificationManager nm = (NotificationManager)
                 getSystemService(Context.NOTIFICATION_SERVICE);

@@ -29,6 +29,11 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 共享检测逻辑 v4:多信号、fail-closed。
@@ -268,6 +273,50 @@ public final class RegionChecker {
             new ArrayList<Callback>();
     private static final String TAG = "RegionChecker";
     private static final long CHECK_DEADLINE_MS = 16000L;
+    /** v20 打开前复检 UI 超时 = 底层 deadline + 2 秒,消除错位误拦。 */
+    public static final long OPEN_RECHECK_TIMEOUT_MS =
+            CHECK_DEADLINE_MS + 2000L;
+    /** v20 前台加密:全量三源间隔;30 秒只做轻量探测。 */
+    public static final long FULL_CHECK_INTERVAL_MS = 5L * 60L * 1000L;
+    private static final long LIGHT_PROBE_DEADLINE_MS = 9000L;
+
+    /** v20 共享线程池:检测工作线程+并行信号+轻量探测统一收敛。 */
+    private static final ExecutorService CHECK_POOL =
+            Executors.newFixedThreadPool(12, new ThreadFactory() {
+                private int seq = 0;
+                @Override public synchronized Thread newThread(
+                        Runnable r) {
+                    Thread t = new Thread(r,
+                            "RegionCheck-" + (++seq));
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+
+    /** v20 一次检测的在途连接登记,超时统一 disconnect。 */
+    static final class ConnBag {
+        private final Set<HttpURLConnection> conns =
+                java.util.Collections.synchronizedSet(
+                        new HashSet<HttpURLConnection>());
+        void add(HttpURLConnection c) { conns.add(c); }
+        void remove(HttpURLConnection c) { conns.remove(c); }
+        void disconnectAll() {
+            synchronized (conns) {
+                for (HttpURLConnection c
+                        : new ArrayList<HttpURLConnection>(conns)) {
+                    try { c.disconnect(); } catch (Exception ignored) {}
+                }
+                conns.clear();
+            }
+        }
+    }
+
+    // v20 轻量探测基线:最近一次全量检测的出口(进程内,重启后
+    // 基线为空→先全量,不凭旧结论轻量放行)
+    private static volatile long lastFullCheckMs = 0;
+    private static volatile String baselineIp = "";
+    private static volatile String baselineCode = "";
+    private static boolean lightRunning = false;
     private static final long MAX_NETWORK_BACKOFF_MS = 120000L;
     private static volatile String appVersion = "unknown";
     private static int networkFailureCount = 0;
@@ -372,15 +421,179 @@ public final class RegionChecker {
     }
 
     private static void startAsync(final Context app) {
-        Thread worker = new Thread(new Runnable() {
-            @Override public void run() {
-                runAsyncLoop(app);
-            }
-        }, "RegionCheck");
         try {
-            worker.start();
+            CHECK_POOL.execute(new Runnable() {
+                @Override public void run() {
+                    runAsyncLoop(app);
+                }
+            });
         } catch (Throwable error) {
             handleAsyncFatal(app, error);
+        }
+    }
+
+    /**
+     * v20 前台加密监测 tick:绿灯且全量结论未满 5 分钟时只做
+     * 轻量探测(Cloudflare trace + muse.ai,不打 ipapi/ipwho,
+     * 避免 30 秒轮询触发限流→反复黄灯);轻量发现异常(出口
+     * IP/国家变化、muse.ai 拦截/不可达、网络未验证、VPN
+     * 要求未满足、Tor 名单命中)立即强制全量复检,全量结论
+     * 非绿照常强停——fail-closed 不削弱。非绿/基线缺失/
+     * 全量到期直接全量。轻量正常不刷新全量时间戳,绿灯
+     * 新鲜度仍由 5 分钟全量维持。
+     */
+    public static boolean asyncFastTick(final Context ctx,
+                                        Callback callback) {
+        final Context app = ctx.getApplicationContext();
+        synchronized (RegionChecker.class) {
+            if (asyncRunning || lightRunning) return false;
+            long now = System.currentTimeMillis();
+            boolean fullDue = lastFullCheckMs == 0
+                    || now - lastFullCheckMs >= FULL_CHECK_INTERVAL_MS
+                    || baselineCode.length() == 0
+                    || prefs(app).getInt(KEY_STATE, STATE_YELLOW)
+                            != STATE_GREEN;
+            if (fullDue) {
+                // 全量走原路径(10 秒防抖+失败退避在 asyncCheck 内)
+                return asyncCheck(app, false, callback);
+            }
+            lightRunning = true;
+        }
+        try {
+            CHECK_POOL.execute(new Runnable() {
+                @Override public void run() {
+                    lightProbe(app, callback);
+                }
+            });
+        } catch (Throwable error) {
+            synchronized (RegionChecker.class) {
+                lightRunning = false;
+            }
+            Log.e(TAG, "light probe submit failed", error);
+            return asyncCheck(app, true, callback);
+        }
+        return true;
+    }
+
+    private static void lightProbe(final Context app,
+                                   final Callback callback) {
+        boolean anomaly = false;
+        final ConnBag bag = new ConnBag();
+        try {
+            // 网络层先查:未验证/VPN 要求未满足直接异常
+            ConnectivityManager cm = (ConnectivityManager)
+                    app.getSystemService(Context.CONNECTIVITY_SERVICE);
+            Network net = cm != null ? cm.getActiveNetwork() : null;
+            NetworkCapabilities caps = net != null
+                    ? cm.getNetworkCapabilities(net) : null;
+            boolean validated = caps != null
+                    && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    && caps.hasCapability(
+                            NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+            boolean vpn = caps != null && caps.hasTransport(
+                    NetworkCapabilities.TRANSPORT_VPN);
+            if (!validated) anomaly = true;
+            if (prefs(app).getBoolean(KEY_REQUIRE_VPN, false)
+                    && !vpn) anomaly = true;
+
+            final String[] traceIp = {""}, traceCode = {""};
+            final boolean[] traceOk = {false}, museOk = {false};
+            Future<?> fTrace = CHECK_POOL.submit(new Runnable() {
+                @Override public void run() {
+                    try {
+                        String body = fetch(
+                                "https://www.cloudflare.com"
+                                        + "/cdn-cgi/trace",
+                                7000, bag).body;
+                        for (String line : body.split("\n")) {
+                            int eq = line.indexOf('=');
+                            if (eq <= 0) continue;
+                            String k = line.substring(0, eq).trim();
+                            String v = line.substring(eq + 1).trim();
+                            if ("ip".equals(k)) traceIp[0] = v;
+                            else if ("loc".equals(k)) {
+                                traceCode[0] = validCountryCode(v);
+                            }
+                        }
+                        traceOk[0] = traceIp[0].length() > 0
+                                && traceCode[0].length() == 2
+                                && !"XX".equals(traceCode[0]);
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            Future<?> fMuse = CHECK_POOL.submit(new Runnable() {
+                @Override public void run() {
+                    try {
+                        FetchResult fr = fetchManual(
+                                "https://muse.ai/", 8000, bag);
+                        if (fr.status < 200 || fr.status >= 400) return;
+                        String hay = (fr.finalUrl + "\n" + fr.body)
+                                .toLowerCase(Locale.US);
+                        for (String phrase : BLOCK_PHRASES) {
+                            if (hay.contains(phrase)) return;
+                        }
+                        String host = new URL(fr.finalUrl).getHost()
+                                .toLowerCase(Locale.US);
+                        if (!host.equals("muse.ai")
+                                && !host.endsWith(".muse.ai")) return;
+                        String coloCountry = coloCountry(fr.colo);
+                        if (coloCountry.length() > 0
+                                && isUnsupportedColo(coloCountry)
+                                && !isUnsupportedColo(baselineCode)) {
+                            return;
+                        }
+                        museOk[0] = true;
+                    } catch (Exception ignored) {
+                    }
+                }
+            });
+            long deadline = SystemClock.elapsedRealtime()
+                    + LIGHT_PROBE_DEADLINE_MS;
+            for (Future<?> f : new Future<?>[]{fTrace, fMuse}) {
+                long remaining = deadline
+                        - SystemClock.elapsedRealtime();
+                try {
+                    if (remaining > 0) {
+                        f.get(remaining, TimeUnit.MILLISECONDS);
+                    }
+                } catch (Exception timeout) {
+                    anomaly = true;
+                }
+                if (!f.isDone()) {
+                    f.cancel(true);
+                    anomaly = true;
+                }
+            }
+            if (!traceOk[0] || !museOk[0]) anomaly = true;
+            if (traceOk[0]) {
+                if (!traceCode[0].equals(baselineCode)) anomaly = true;
+                // 同族 IP 变化→全量(IP 变化时全量复检);
+                // v4/v6 家族不同不比地址,国家已比对
+                boolean sameFamily =
+                        traceIp[0].contains(":")
+                                == baselineIp.contains(":");
+                if (sameFamily && baselineIp.length() > 0
+                        && !traceIp[0].equals(baselineIp)) {
+                    anomaly = true;
+                }
+                if (OfflineIntel.isTorExit(app, traceIp[0])) {
+                    anomaly = true;
+                }
+            }
+        } catch (Throwable error) {
+            Log.e(TAG, "light probe failed", error);
+            anomaly = true;
+        } finally {
+            bag.disconnectAll();
+            synchronized (RegionChecker.class) {
+                lightRunning = false;
+            }
+        }
+        if (anomaly) {
+            // 异常立即强制全量(fail-closed),结论非绿走强停链
+            asyncCheck(app, true, callback);
         }
     }
 
@@ -574,6 +787,7 @@ public final class RegionChecker {
         }
         final Result r = new Result();
         r.checkedAt = System.currentTimeMillis();
+        final ConnBag bag = new ConnBag();
 
         // 信号 0:网络连通性 / captive portal
         try {
@@ -632,11 +846,11 @@ public final class RegionChecker {
         final boolean[] v6GeoFail = {false}, v4Mismatch = {false};
         final String[] v6Code = {""};
 
-        Thread tA = new Thread(new Runnable() {
+        Runnable tA = new Runnable() {
             @Override public void run() {
                 try {
                     JSONObject j = new JSONObject(
-                            fetch("https://ipapi.co/json/", 9000).body);
+                            fetch("https://ipapi.co/json/", 9000, bag).body);
                     ipA[0] = j.optString("ip", "");
                     r.countryA = j.optString("country_name", "");
                     r.countryCodeA = validCountryCode(j.optString("country_code", ""));
@@ -651,12 +865,12 @@ public final class RegionChecker {
                     errA[0] = "ipapi.co 失败";
                 }
             }
-        });
-        Thread tB = new Thread(new Runnable() {
+        };
+        Runnable tB = new Runnable() {
             @Override public void run() {
                 try {
                     JSONObject j = new JSONObject(
-                            fetch("https://ipwho.is/", 9000).body);
+                            fetch("https://ipwho.is/", 9000, bag).body);
                     if (j.optBoolean("success", false)) {
                         ipB[0] = j.optString("ip", "");
                         r.countryB = j.optString("country", "");
@@ -686,13 +900,13 @@ public final class RegionChecker {
                     errB[0] = "ipwho.is 失败";
                 }
             }
-        });
-        Thread tC = new Thread(new Runnable() {
+        };
+        Runnable tC = new Runnable() {
             @Override public void run() {
                 try {
                     String body = fetch(
                             "https://www.cloudflare.com/cdn-cgi/trace",
-                            9000).body;
+                            9000, bag).body;
                     for (String line : body.split("\\n")) {
                         int eq = line.indexOf('=');
                         if (eq <= 0) continue;
@@ -712,27 +926,27 @@ public final class RegionChecker {
                     errC[0] = "Cloudflare trace 失败";
                 }
             }
-        });
-        Thread tV4 = new Thread(new Runnable() {
+        };
+        Runnable tV4 = new Runnable() {
             @Override public void run() {
                 try {
-                    String ip = fetch("https://api4.ipify.org", 7000)
+                    String ip = fetch("https://api4.ipify.org", 7000, bag)
                             .body.trim();
                     if (ip.matches("[0-9.]+")) r.ipv4 = ip;
                 } catch (Exception ignored) {
                 }
             }
-        });
-        Thread tV6 = new Thread(new Runnable() {
+        };
+        Runnable tV6 = new Runnable() {
             @Override public void run() {
                 try {
-                    String ip = fetch("https://api6.ipify.org", 7000)
+                    String ip = fetch("https://api6.ipify.org", 7000, bag)
                             .body.trim();
                     if (!ip.contains(":")) return; // 无 IPv6 出口,不算异常
                     r.ipv6 = ip;
                     try {
                         JSONObject j = new JSONObject(fetch(
-                                "https://ipwho.is/" + ip, 9000).body);
+                                "https://ipwho.is/" + ip, 9000, bag).body);
                         if (j.optBoolean("success", false)) {
                             r.ipv6Country = j.optString("country", "");
                             v6Code[0] = validCountryCode(j.optString("country_code", ""));
@@ -746,12 +960,12 @@ public final class RegionChecker {
                     // 无 IPv6 出口
                 }
             }
-        });
-        Thread tMuse = new Thread(new Runnable() {
+        };
+        Runnable tMuse = new Runnable() {
             @Override public void run() {
                 try {
                     FetchResult fr = fetchManual("https://muse.ai/",
-                            13000);
+                            13000, bag);
                     r.museStatus = fr.status;
                     r.museFinalUrl = fr.finalUrl;
                     r.museColo = fr.colo;
@@ -777,9 +991,9 @@ public final class RegionChecker {
                     r.notes.add("Muse 页面请求失败");
                 }
             }
-        });
+        };
 
-        Thread tDns = new Thread(new Runnable() {
+        Runnable tDns = new Runnable() {
             @Override public void run() {
                 r.dnsChecked = true;
                 try {
@@ -806,7 +1020,7 @@ public final class RegionChecker {
                                 JSONObject j = new JSONObject(fetch(
                                         "https://ipwho.is/"
                                                 + r.museResolvedIp,
-                                        7000).body);
+                                        7000, bag).body);
                                 if (j.optBoolean("success", false)) {
                                     r.museResolvedCountry = j.optString(
                                             "country_code", "");
@@ -819,27 +1033,40 @@ public final class RegionChecker {
                     r.dnsOk = false;
                 }
             }
-        });
-        Thread[] threads = {tA, tB, tC, tV4, tV6, tMuse, tDns};
+        };
+        Runnable[] tasks = {tA, tB, tC, tV4, tV6, tMuse, tDns};
+        List<Future<?>> futures = new ArrayList<Future<?>>();
+        for (Runnable task : tasks) {
+            futures.add(CHECK_POOL.submit(task));
+        }
         long deadline = SystemClock.elapsedRealtime() + CHECK_DEADLINE_MS;
-        for (Thread t : threads) t.start();
         boolean timedOut = false;
-        for (Thread t : threads) {
+        for (Future<?> f : futures) {
             long remaining = deadline - SystemClock.elapsedRealtime();
             try {
-                if (remaining > 0) t.join(remaining);
+                if (remaining > 0) {
+                    f.get(remaining, TimeUnit.MILLISECONDS);
+                }
             } catch (InterruptedException interrupted) {
                 Thread.currentThread().interrupt();
                 timedOut = true;
                 break;
+            } catch (Exception timeoutOrError) {
+                // 任务内部已各自兜底;此处超时/异常按整体超时处理
+                if (!f.isDone()) {
+                    timedOut = true;
+                    break;
+                }
             }
-            if (t.isAlive()) {
+            if (!f.isDone()) {
                 timedOut = true;
                 break;
             }
         }
         if (timedOut) {
-            for (Thread t : threads) t.interrupt();
+            for (Future<?> f : futures) f.cancel(true);
+            // v20 超时主动断开在途连接,不等读超时自然结束
+            bag.disconnectAll();
             // 超时工作线程只能写旧对象,不再与 UI 共享可变结果。
             Result timeout = new Result();
             timeout.checkedAt = System.currentTimeMillis();
@@ -1004,7 +1231,7 @@ public final class RegionChecker {
                 try {
                     JSONObject j = new JSONObject(fetch(
                             "https://ipwho.is/" + r.ipv4,
-                            (int) Math.min(9000L, remaining)).body);
+                            (int) Math.min(9000L, remaining), bag).body);
                     if (j.optBoolean("success", false)) {
                         String code = validCountryCode(
                                 j.optString("country_code", ""));
@@ -1061,7 +1288,8 @@ public final class RegionChecker {
                                 + java.net.URLEncoder.encode(r.ip, "UTF-8")
                                 + "&sourceapp=muse-region-check";
                         JSONObject j = new JSONObject(fetch(url,
-                                (int) Math.min(8000L, remaining)).body);
+                                (int) Math.min(8000L, remaining),
+                                bag).body);
                         JSONObject data = j.optJSONObject("data");
                         JSONArray arr = data != null
                                 ? data.optJSONArray("asns") : null;
@@ -1575,7 +1803,8 @@ public final class RegionChecker {
      * 用于核对 muse.ai 连接落点与出口结论是否一致(分流检测)。
      * 注:应用层只能看到响应头与重定向链,看不到浏览器 WebRTC 泄漏。
      */
-    private static FetchResult fetchManual(String urlStr, int timeoutMs)
+    private static FetchResult fetchManual(String urlStr, int timeoutMs,
+                                           ConnBag bag)
             throws Exception {
         String current = urlStr;
         for (int hop = 0; hop <= 5; hop++) {
@@ -1595,6 +1824,7 @@ public final class RegionChecker {
             }
             HttpURLConnection conn = (HttpURLConnection)
                     hopUrl.openConnection();
+            if (bag != null) bag.add(conn);
             conn.setConnectTimeout(timeoutMs);
             conn.setReadTimeout(timeoutMs);
             conn.setInstanceFollowRedirects(false);
@@ -1638,16 +1868,19 @@ public final class RegionChecker {
                 fr.body = sb.toString();
                 return fr;
             } finally {
+                if (bag != null) bag.remove(conn);
                 conn.disconnect();
             }
         }
         throw new Exception("重定向次数过多");
     }
 
-    private static FetchResult fetch(String urlStr, int timeoutMs)
+    private static FetchResult fetch(String urlStr, int timeoutMs,
+                                     ConnBag bag)
             throws Exception {
         HttpURLConnection conn = (HttpURLConnection)
                 new URL(urlStr).openConnection();
+        if (bag != null) bag.add(conn);
         conn.setConnectTimeout(timeoutMs);
         conn.setReadTimeout(timeoutMs);
         conn.setInstanceFollowRedirects(true);
@@ -1672,6 +1905,7 @@ public final class RegionChecker {
             }
             fr.body = sb.toString();
         } finally {
+            if (bag != null) bag.remove(conn);
             conn.disconnect();
         }
         return fr;
@@ -1683,6 +1917,13 @@ public final class RegionChecker {
 
     /** 保存结论与历史,供无障碍服务/主界面读取;返回保存前的旧状态。 */
     public static int saveResult(Context ctx, Result r) {
+        // v20 全量结论更新轻量探测基线(仅完整出口结论)
+        if (r.ipOk && r.countryCode.length() == 2) {
+            baselineIp = r.ip;
+            baselineCode = r.countryCode.toUpperCase(Locale.US);
+            lastFullCheckMs = r.checkedAt > 0 ? r.checkedAt
+                    : System.currentTimeMillis();
+        }
         SharedPreferences p = prefs(ctx);
         int old = p.getInt(KEY_STATE, STATE_YELLOW);
         long now = r.checkedAt > 0 ? r.checkedAt : System.currentTimeMillis();

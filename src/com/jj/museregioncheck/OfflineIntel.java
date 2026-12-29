@@ -63,6 +63,20 @@ public final class OfflineIntel {
     private static final long TOR_UPDATE_MS = 6L * 3600 * 1000;
     private static final String KEY_ASN_UPDATED = "intel_asn_updated_ms";
     private static final String KEY_TOR_UPDATED = "intel_tor_updated_ms";
+    // v20 更新失败冷却:失败后 1 小时内不重试,弱网不反复拉大文件
+    private static final String KEY_ASN_FAIL = "intel_asn_fail_ms";
+    private static final String KEY_TOR_FAIL = "intel_tor_fail_ms";
+    private static final long FAIL_COOLDOWN_MS = 3600L * 1000L;
+    private static final java.util.concurrent.ExecutorService UPDATE_POOL =
+            java.util.concurrent.Executors.newSingleThreadExecutor(
+                    new java.util.concurrent.ThreadFactory() {
+                        @Override public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r,
+                                    "offline-intel-update");
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    });
 
     private static volatile Map<Long, Integer> asnMap;
     private static volatile Set<String> torSet;
@@ -245,12 +259,16 @@ public final class OfflineIntel {
         SharedPreferences p = RegionChecker.prefs(app);
         long now = System.currentTimeMillis();
         final boolean asnDue = now - p.getLong(KEY_ASN_UPDATED, 0)
-                >= ASN_UPDATE_MS;
+                >= ASN_UPDATE_MS
+                && now - p.getLong(KEY_ASN_FAIL, 0)
+                        >= FAIL_COOLDOWN_MS;
         final boolean torDue = now - p.getLong(KEY_TOR_UPDATED, 0)
-                >= TOR_UPDATE_MS;
+                >= TOR_UPDATE_MS
+                && now - p.getLong(KEY_TOR_FAIL, 0)
+                        >= FAIL_COOLDOWN_MS;
         if ((!asnDue && !torDue) || updating) return;
         updating = true;
-        new Thread(new Runnable() {
+        UPDATE_POOL.execute(new Runnable() {
             @Override public void run() {
                 try {
                     if (torDue) updateTor(app);
@@ -259,22 +277,31 @@ public final class OfflineIntel {
                     updating = false;
                 }
             }
-        }, "offline-intel-update").start();
+        });
     }
 
     private static void updateTor(Context app) {
         try {
             byte[] data = download(TOR_URL, 512 * 1024);
             Set<String> parsed = parseTor(data);
-            if (parsed == null) return;
+            if (parsed == null) {
+                markFail(app, KEY_TOR_FAIL);
+                return;
+            }
             writeAtomic(app, TOR_FILE, data);
             synchronized (OfflineIntel.class) { torSet = parsed; }
             RegionChecker.prefs(app).edit()
                     .putLong(KEY_TOR_UPDATED,
-                            System.currentTimeMillis()).apply();
+                            System.currentTimeMillis())
+                    .putLong(KEY_TOR_FAIL, 0).apply();
         } catch (Exception ignored) {
-            // 保留旧表
+            markFail(app, KEY_TOR_FAIL); // 保留旧表+失败冷却
         }
+    }
+
+    private static void markFail(Context app, String key) {
+        RegionChecker.prefs(app).edit()
+                .putLong(key, System.currentTimeMillis()).apply();
     }
 
     private static void updateAsn(Context app) {
@@ -282,14 +309,18 @@ public final class OfflineIntel {
             byte[] csv = download(ASN_URL, 16 * 1024 * 1024);
             byte[] bin = distillCsv(csv);
             Map<Long, Integer> parsed = parseBin(bin);
-            if (parsed == null || parsed.size() < 50000) return;
+            if (parsed == null || parsed.size() < 50000) {
+                markFail(app, KEY_ASN_FAIL);
+                return;
+            }
             writeAtomic(app, ASN_FILE, bin);
             synchronized (OfflineIntel.class) { asnMap = parsed; }
             RegionChecker.prefs(app).edit()
                     .putLong(KEY_ASN_UPDATED,
-                            System.currentTimeMillis()).apply();
+                            System.currentTimeMillis())
+                    .putLong(KEY_ASN_FAIL, 0).apply();
         } catch (Exception ignored) {
-            // 保留旧表
+            markFail(app, KEY_ASN_FAIL); // 保留旧表+失败冷却
         }
     }
 
