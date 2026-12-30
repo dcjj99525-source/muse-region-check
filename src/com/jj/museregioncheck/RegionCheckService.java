@@ -9,6 +9,7 @@ import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -179,6 +180,32 @@ public class RegionCheckService extends Service {
                     handler.post(new Runnable() {
                         @Override public void run() {
                             // 网络恢复:清失败退避并立即重检
+                            RegionChecker.clearNetworkBackoff();
+                            triggerCheck(true);
+                        }
+                    });
+                }
+                // v21 VALIDATED/CAPTIVE 变化立即复检:门户登录完成
+                // (未验证→已验证)马上重探;验证丢失马上黄灯拦截,
+                // 不等 5 分钟周期。只在状态翻转时触发防抖动刷屏。
+                private Boolean lastValidated;
+                @Override public void onCapabilitiesChanged(
+                        Network network,
+                        NetworkCapabilities caps) {
+                    boolean validated = caps != null
+                            && caps.hasCapability(NetworkCapabilities
+                                    .NET_CAPABILITY_INTERNET)
+                            && caps.hasCapability(NetworkCapabilities
+                                    .NET_CAPABILITY_VALIDATED)
+                            && !caps.hasCapability(NetworkCapabilities
+                                    .NET_CAPABILITY_CAPTIVE_PORTAL);
+                    if (lastValidated != null
+                            && lastValidated == validated) return;
+                    boolean first = lastValidated == null;
+                    lastValidated = validated;
+                    if (first) return;
+                    handler.post(new Runnable() {
+                        @Override public void run() {
                             RegionChecker.clearNetworkBackoff();
                             triggerCheck(true);
                         }

@@ -5,7 +5,10 @@ import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.LinkProperties;
 import android.net.ProxyInfo;
+import android.os.Build;
+import android.telephony.SubscriptionManager;
 import android.telephony.TelephonyManager;
 import android.os.Handler;
 import android.os.Looper;
@@ -180,6 +183,10 @@ public final class RegionChecker {
         public boolean blocked = false;
         public boolean networkValidated = false;
         public boolean hasNetwork = false;
+        // v21 captive portal / Private DNS(辅助信号)
+        public boolean captivePortal = false;
+        public boolean privateDnsActive = false;
+        public String privateDnsServer = "";
         // v4
         public String asn = "", connType = "", ipTimezone = "";
         public String lockCode = "", lockName = "";
@@ -321,6 +328,9 @@ public final class RegionChecker {
     private static volatile String appVersion = "unknown";
     private static int networkFailureCount = 0;
     private static long networkBackoffUntilMs = 0;
+    // v21 情报源 429 熔断:host -> 冷却截止(elapsedRealtime)
+    private static final java.util.Map<String, Long> hostCooldownUntilMs =
+            new java.util.HashMap<String, Long>();
 
     public static void clearNetworkBackoff() {
         synchronized (RegionChecker.class) {
@@ -704,8 +714,11 @@ public final class RegionChecker {
                     || !r.ipOk || r.museStatus < 0;
             if (networkFailed) {
                 networkFailureCount = Math.min(3, networkFailureCount + 1);
-                long delay = Math.min(MAX_NETWORK_BACKOFF_MS,
+                long base = Math.min(MAX_NETWORK_BACKOFF_MS,
                         30000L * (1L << (networkFailureCount - 1)));
+                // v21 jitter ±20%,避免多源/多轮同步重试撞限流
+                long delay = base + (long) (base * 0.2
+                        * (Math.random() * 2 - 1));
                 networkBackoffUntilMs = SystemClock.elapsedRealtime()
                         + delay;
             } else {
@@ -804,6 +817,16 @@ public final class RegionChecker {
                                 NetworkCapabilities.NET_CAPABILITY_VALIDATED);
                 r.vpnTransport = caps != null && caps.hasTransport(
                         NetworkCapabilities.TRANSPORT_VPN);
+                r.captivePortal = caps != null && caps.hasCapability(
+                        NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
+                if (Build.VERSION.SDK_INT >= 28) {
+                    LinkProperties lp = cm.getLinkProperties(net);
+                    if (lp != null) {
+                        r.privateDnsActive = lp.isPrivateDnsActive();
+                        String pd = lp.getPrivateDnsServerName();
+                        r.privateDnsServer = pd != null ? pd : "";
+                    }
+                }
             }
             // 只认当前应用默认网络的 TRANSPORT_VPN。其他 Network 上
             // 存在 VPN 接口,不代表本应用或 Muse 应用实际经过该隧道。
@@ -830,8 +853,26 @@ public final class RegionChecker {
         }
         if (!r.hasNetwork) {
             r.notes.add("无可用网络");
+        } else if (r.captivePortal) {
+            r.notes.add("网络处于登录门户(captive portal),未探测出口");
         } else if (!r.networkValidated) {
-            r.notes.add("网络未通过连通性验证(可能需登录门户)");
+            r.notes.add("网络未通过连通性验证(可能需登录门户),未探测出口");
+        }
+        if (r.privateDnsActive) {
+            r.notes.add("Private DNS 已启用"
+                    + (r.privateDnsServer.length() > 0
+                            ? "(" + r.privateDnsServer + ")" : "")
+                    + ",仅辅助信号");
+        }
+        // v21 fail-closed 防抖:无网络/门户/未验证时不发探测请求。
+        // 此前照常探测可能探到门户 IP,污染国家跳变历史与基线,
+        // 结论本来就是黄灯;现在直接黄灯返回,等 VALIDATED
+        // 变化回调触发复检。绝不冻结旧绿灯。
+        if (!r.hasNetwork || !r.networkValidated || r.captivePortal) {
+            r.state = STATE_YELLOW;
+            r.travelMode = travelMode(ctx);
+            r.strictMode = prefs(ctx).getBoolean(KEY_STRICT, false);
+            return r;
         }
 
         final String[] errA = {""}, errB = {""};
@@ -1169,6 +1210,19 @@ public final class RegionChecker {
         try {
             TelephonyManager tm = (TelephonyManager)
                     ctx.getSystemService(Context.TELEPHONY_SERVICE);
+            // v21 双 SIM:优先当前数据卡(active data subscription),
+            // 避免默认卡与实际数据出口不一致造成 SIM 国家误报
+            try {
+                int subId = SubscriptionManager
+                        .getActiveDataSubscriptionId();
+                if (tm != null && subId != SubscriptionManager
+                        .INVALID_SUBSCRIPTION_ID) {
+                    TelephonyManager subTm =
+                            tm.createForSubscriptionId(subId);
+                    if (subTm != null) tm = subTm;
+                }
+            } catch (Exception ignored) {
+            }
             if (tm != null) {
                 String sim = tm.getSimCountryIso();
                 r.simCountry = sim != null
@@ -1875,9 +1929,40 @@ public final class RegionChecker {
         throw new Exception("重定向次数过多");
     }
 
+    /** v21 429 熔断检查:冷却期内直接失败,不打该源(其余源照常)。 */
+    private static void checkHostCooldown(String host) throws Exception {
+        synchronized (hostCooldownUntilMs) {
+            Long until = hostCooldownUntilMs.get(host);
+            if (until != null
+                    && SystemClock.elapsedRealtime() < until) {
+                throw new Exception("source cooling down: " + host);
+            }
+        }
+    }
+
+    private static void noteRateLimited(String host,
+                                        HttpURLConnection conn) {
+        long delayMs = 60000L;
+        try {
+            String ra = conn.getHeaderField("Retry-After");
+            if (ra != null) {
+                long sec = Long.parseLong(ra.trim());
+                if (sec > 0) delayMs = sec * 1000L;
+            }
+        } catch (Exception ignored) {
+        }
+        delayMs = Math.min(delayMs, 10L * 60L * 1000L);
+        delayMs += (long) (delayMs * 0.1 * Math.random());
+        synchronized (hostCooldownUntilMs) {
+            hostCooldownUntilMs.put(host,
+                    SystemClock.elapsedRealtime() + delayMs);
+        }
+    }
+
     private static FetchResult fetch(String urlStr, int timeoutMs,
                                      ConnBag bag)
             throws Exception {
+        checkHostCooldown(new URL(urlStr).getHost());
         HttpURLConnection conn = (HttpURLConnection)
                 new URL(urlStr).openConnection();
         if (bag != null) bag.add(conn);
@@ -1889,6 +1974,9 @@ public final class RegionChecker {
         FetchResult fr = new FetchResult();
         try {
             fr.status = conn.getResponseCode();
+            if (fr.status == 429) {
+                noteRateLimited(conn.getURL().getHost(), conn);
+            }
             fr.finalUrl = conn.getURL().toString();
             InputStream in = fr.status >= 400
                     ? conn.getErrorStream() : conn.getInputStream();
