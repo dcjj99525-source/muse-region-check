@@ -20,6 +20,8 @@ public final class Notifications {
     public static final int ID_SILENT = 1004;
     /** v14 异常时引导清理 Muse 缓存(独立 ID,不覆盖强停警告)。 */
     public static final int ID_CACHE_GUIDE = 1005;
+    /** v22 无障碍被关/FGS 超时等保活异常(独立 ID,不覆盖区域警告)。 */
+    public static final int ID_KEEPALIVE = 1006;
 
     private Notifications() {}
 
@@ -219,6 +221,23 @@ public final class Notifications {
         NotificationManager nm = (NotificationManager)
                 ctx.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.notify(ID_SILENT, n);
+    }
+
+    /** v22 保活异常高优先级警告(无障碍被关/FGS 超时),点击回本应用。 */
+    public static void alertKeepAlive(Context ctx, String title,
+                                      String text) {
+        ensureChannels(ctx);
+        Notification n = new Notification.Builder(ctx, CHANNEL_ALERT)
+                .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text))
+                .setContentIntent(openAppIntent(ctx, true))
+                .setAutoCancel(true)
+                .build();
+        NotificationManager nm = (NotificationManager)
+                ctx.getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(ID_KEEPALIVE, n);
     }
 
     /** 普通通知(恢复绿)。 */

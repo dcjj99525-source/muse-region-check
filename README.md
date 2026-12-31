@@ -2,6 +2,17 @@
 
 > 纯自用小垃圾，个人自用小工具。功能是区域检测/拦截提醒，无绕过地区限制功能。
 
+## v22 HyperOS 保活增量（Grok 建议筛选采纳）
+
+- 保活自检闭环：保活清单与一键自检新增待机分桶（UsageStatsManager 查自己，无需使用情况权限；RARE 黄、RESTRICTED 红并给改善引导）与上次进程退出原因（ApplicationExitInfo，API 30+；24 小时内被杀/强停/崩溃标红，按原因给建议，如强停须手动打开、被清理查三件套）；常驻运行时长显示（配额感知）。
+- FGS onTimeout 优雅停机：系统超时回调时记心跳、排 job+闹钟兜底检测、通知用户后 stopSelf，不立即重启硬顶配额（当前 specialUse 不在 Android 15 的 6 小时配额内，此为 target/OEM 规则变化兜底）。
+- 无障碍被关守卫：常驻开启但无障碍被关时每分钟检查、高优先级通知一次（拦截失效），重新开启清标记；开启按钮改为引导弹窗，含 Android 13+ 侧载「允许受限制的设置」步骤（应用信息→右上角 ⋮）。
+- direct boot 硬化：未解锁时 serviceEnabled 只读 deviceProtectedStorage 镜像，不碰凭据加密存储。
+- 已实现无需改：HyperOS 自启动/省电无限制/锁定引导按钮与清单、specialUse subtype 声明、BOOT/LOCKED_BOOT/MY_PACKAGE_REPLACED+持久化 job 兜底链。
+- 否决：盲升 targetSdk 35/36（本地仅 android-34 工具链，且 FGS/边到边/广播规则需真机回归，收益不明确）；流氓保活（双进程互拉/1 像素/WakeLock 等）不做。
+
+无新增权限（仍 8 个），targetSdk 34、minSdk 26、包名与签名不变，同签名覆盖升级。
+
 ## v21 降低误报（Grok 建议筛选采纳）
 
 - 无网络 / captive portal / 网络未 VALIDATED 时直接黄灯、不发探测请求，避免探到门户 IP 污染国家跳变历史与轻量基线；VALIDATED 状态翻转（门户登录完成或验证丢失）由 NetworkCallback 立即触发复检，不等周期。绝不冻结旧绿灯。

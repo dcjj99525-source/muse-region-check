@@ -521,8 +521,7 @@ public class MainActivity extends Activity {
         addButton(root, "跳转无障碍设置（开启拦截）", dp(12),
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
-                        startActivity(new Intent(
-                                Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                        showAccessibilityGuide();
                     }
                 });
 
@@ -1794,9 +1793,63 @@ public class MainActivity extends Activity {
                 + "⬜ 锁定后台任务:最近任务长按卡片→锁定(手动确认)\n"
                 + "⬜ 关闭锁屏后清理内存(HyperOS,手动确认)\n"
                 + "⬜ 允许后台弹出界面(HyperOS,手动确认)\n"
-                + "⬜ 无障碍「Muse 区域拦截」:开(保活锚点+拦截)\n"
+                + (accessibilityEnabled() ? "🟢" : "🔴")
+                + " 无障碍「Muse 区域拦截」:"
+                + (accessibilityEnabled()
+                        ? "已开启(保活锚点+拦截)"
+                        : "未开启!拦截失效,点上方按钮按引导开启")
+                + "\n"
+                + (RegionCheckService.isRunning()
+                        ? "🟢 " + KeepAlive.fgsUptimeText(this) + "\n"
+                        : "")
+                + (KeepAlive.standbyLevel(this) == 0 ? "🟢"
+                        : KeepAlive.standbyLevel(this) == 2 ? "🔴" : "🟡")
+                + " " + KeepAlive.standbyText(this) + "\n"
+                + (KeepAlive.lastExitLevel(this) == 0 ? "🟢"
+                        : KeepAlive.lastExitLevel(this) == 2 ? "🔴" : "🟡")
+                + " " + KeepAlive.lastExitText(this) + "\n"
                 + "注:JobScheduler 可能延迟或失效,"
                 + "锁屏久了唤醒延迟,常驻前台服务是主力");
+    }
+
+    /**
+     * v22 无障碍开启/恢复引导:侧载应用在 Android 13+ 开关可能
+     * 灰色(受限制的设置),先去应用信息允许,再去无障碍开启。
+     */
+    private void showAccessibilityGuide() {
+        awaitingManualReturn = true;
+        new AlertDialog.Builder(this)
+                .setTitle("开启无障碍「Muse 区域拦截」")
+                .setMessage("1. 点「去无障碍设置」,找到「Muse 区域拦截」"
+                        + "并开启(只看前台包名,不读屏幕内容)。\n"
+                        + "2. 开关是灰色点不了:先点「去应用信息」,在"
+                        + "右上角 ⋮ 里选「允许受限制的设置」(Android "
+                        + "13+ 侧载应用限制),再回无障碍设置开启。\n"
+                        + "3. HyperOS 若提示风险,确认是本应用后继续;"
+                        + "开启后回来会自动复检。")
+                .setPositiveButton("去无障碍设置",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(
+                                    DialogInterface d, int w) {
+                                try {
+                                    startActivity(new Intent(Settings
+                                            .ACTION_ACCESSIBILITY_SETTINGS));
+                                } catch (Exception e) {
+                                    openAppDetails(
+                                            "在设置里找无障碍→已安装的应用");
+                                }
+                            }
+                        })
+                .setNeutralButton("去应用信息",
+                        new DialogInterface.OnClickListener() {
+                            @Override public void onClick(
+                                    DialogInterface d, int w) {
+                                openAppDetails("右上角 ⋮ → "
+                                        + "允许受限制的设置");
+                            }
+                        })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     /** 小米自启动管理页;打不开则退到应用详情页。 */
@@ -2510,7 +2563,16 @@ public class MainActivity extends Activity {
         items.add(new CheckItem(3,
                 "允许后台弹出界面(HyperOS,点此去设)",
                 ACT_HYPEROS_POPUP));
-        // 23 区域结论
+        // 23 v22 保活诊断:待机分桶 + 上次退出原因
+        items.add(new CheckItem(KeepAlive.standbyLevel(this),
+                KeepAlive.standbyText(this),
+                KeepAlive.standbyLevel(this) > 0
+                        ? ACT_POWER : ACT_NONE));
+        items.add(new CheckItem(KeepAlive.lastExitLevel(this),
+                KeepAlive.lastExitText(this),
+                KeepAlive.lastExitLevel(this) > 0
+                        ? ACT_AUTOSTART : ACT_NONE));
+        // 24 区域结论
         items.add(new CheckItem(
                 r.state == RegionChecker.STATE_GREEN ? 0
                         : r.state == RegionChecker.STATE_RED ? 2 : 1,
@@ -2587,11 +2649,7 @@ public class MainActivity extends Activity {
             case ACT_LOCK: lockCurrentCountry(); break;
             case ACT_REPAIR: runRepair(); break;
             case ACT_ACCESSIBILITY:
-                awaitingManualReturn = true;
-                startActivity(new Intent(
-                        Settings.ACTION_ACCESSIBILITY_SETTINGS));
-                Toast.makeText(this, "开启「Muse 区域拦截」,回来自动复检",
-                        Toast.LENGTH_LONG).show();
+                showAccessibilityGuide();
                 break;
             case ACT_NOTIFICATION:
                 if (Build.VERSION.SDK_INT >= 33

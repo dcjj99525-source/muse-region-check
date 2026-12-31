@@ -70,6 +70,8 @@ public class RegionCheckService extends Service {
         @Override public void run() {
             if (!running) return;
             KeepAlive.heartbeat(RegionCheckService.this, "service");
+            // v22 无障碍被关(拦截失效)守卫:每分钟查,异常通知一次
+            KeepAlive.checkAccessibilityGuard(RegionCheckService.this);
             handler.postDelayed(this, 60L * 1000L);
         }
     };
@@ -146,6 +148,7 @@ public class RegionCheckService extends Service {
         instance = this;
         Notifications.ensureChannels(this);
         KeepAlive.heartbeat(this, "service");
+        KeepAlive.recordFgsStart(this);
         String text = userUnlocked()
                 ? RegionChecker.prefs(this).getString(
                         RegionChecker.KEY_STATE_TEXT, "🟡 正在检测当前出口…")
@@ -318,6 +321,35 @@ public class RegionCheckService extends Service {
             handler.post(periodic);
         }
         return START_STICKY;
+    }
+
+    /**
+     * v22 FGS 超时优雅停机:系统要求超时后数秒内 stopSelf,否则
+     * 进程被杀。当前 specialUse 不在 Android 15 的 6 小时配额
+     * (dataSync/mediaProcessing)内,但 target/OEM 规则变化时
+     * 这里兜底:记心跳、排 job+闹钟兜底检测、通知用户,不立即
+     * 重启前台服务硬顶配额。Android 15 的 onTimeout(startId,type)
+     * 默认转发到本方法。
+     */
+    @Override
+    public void onTimeout(int startId) {
+        KeepAlive.heartbeat(this, "fgs_timeout");
+        if (KeepAlive.serviceEnabled(this)) {
+            KeepAlive.scheduleOneShotJob(this, 15L * 60L * 1000L);
+            KeepAlive.scheduleAlarm(this, 10L * 60L * 1000L);
+            Notifications.alertKeepAlive(this,
+                    "⚠️ 常驻服务被系统超时停止",
+                    "前台服务运行配额到期,已优雅停止并排兜底检测;"
+                            + "打开一次本应用可立即恢复常驻。");
+        }
+        running = false;
+        fastMode = false;
+        handler.removeCallbacks(periodic);
+        handler.removeCallbacks(heartbeatTask);
+        unregisterListeners();
+        try { stopForeground(STOP_FOREGROUND_REMOVE); }
+        catch (Exception ignored) {}
+        stopSelf(startId);
     }
 
     @Override
