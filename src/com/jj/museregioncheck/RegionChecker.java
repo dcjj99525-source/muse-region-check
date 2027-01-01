@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.LinkAddress;
 import android.net.LinkProperties;
 import android.net.ProxyInfo;
 import android.os.Build;
@@ -22,7 +23,10 @@ import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.security.SecureRandom;
 import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
@@ -129,6 +133,9 @@ public final class RegionChecker {
     public static final String KEY_RIPE_CACHE_MS = "ripe_cache_ms";
     public static final String KEY_MUSE_NET_MANUAL_OFF =
             "muse_net_manual_off";
+    // v23 IPv6 前缀级一致性(临时地址轮换只比 /64 前缀)
+    public static final String KEY_IPV6_ADDR = "ipv6_addr";
+    public static final String KEY_IPV6_PREFIX = "ipv6_prefix";
     public static final long SOFT_STALE_RELEASE_MS = 30L * 60L * 1000L;
 
     public static final long FRESH_MS = 10L * 60L * 1000L;
@@ -197,6 +204,18 @@ public final class RegionChecker {
         public String simCountry = "", deviceTimezone = "";
         public boolean tzMismatch = false, simMismatch = false;
         public boolean dnsOk = false, dnsChecked = false;
+        // v23 出口一致性增量(辅助信号,正向证据才收紧)
+        public String dnsServers = "", dnsServerCountry = "";
+        public String dnsServerAsn = "";
+        public boolean dnsMismatch = false; // 解析器在另一支持国家
+        public boolean dnsBlock = false;    // 解析器在不支持地区
+        public boolean cgnatLocal = false;  // 本地地址在 CGNAT 段
+        public boolean exitNonPublic = false; // 出口本身非公网地址
+        public boolean homeRouting = false; // 漫游疑似回母网出口
+        public String udpIp = "", udpCountry = "";
+        public boolean udpChecked = false, udpOk = false;
+        public boolean udpMismatch = false; // UDP 出口国家不一致
+        public String ipv6Prefix = "";
         public boolean strictMode = false;
         public String prevAsn = "";
         public boolean prevLockDev = false;
@@ -239,6 +258,9 @@ public final class RegionChecker {
             if (asnLockDeviation) return "🟡 出口 ASN 已偏离锁定 ASN "
                     + lockAsns + "→" + asn + "，已阻止打开 Muse";
             if (sourcesDisagree) return "🟡 多源出口国家不一致，已阻止打开 Muse";
+            if (dnsBlock) return "🟡 DNS 解析器位于不支持地区，已阻止打开 Muse";
+            if (udpMismatch) return "🟡 UDP 出口国家与 TCP 出口不一致，已阻止打开 Muse";
+            if (exitNonPublic) return "🟡 出口地址非公网地址，无法确认区域，已阻止打开 Muse";
             if (lockDeviation) return "🔴 出口国家已偏离锁定国家 "
                     + lockCode + "→" + countryCode + "，已阻止打开 Muse";
             if (state == STATE_RED) return "🔴 当前在不支持区域，已阻止打开 Muse";
@@ -819,12 +841,28 @@ public final class RegionChecker {
                         NetworkCapabilities.TRANSPORT_VPN);
                 r.captivePortal = caps != null && caps.hasCapability(
                         NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL);
-                if (Build.VERSION.SDK_INT >= 28) {
-                    LinkProperties lp = cm.getLinkProperties(net);
-                    if (lp != null) {
+                LinkProperties lp = cm.getLinkProperties(net);
+                if (lp != null) {
+                    if (Build.VERSION.SDK_INT >= 28) {
                         r.privateDnsActive = lp.isPrivateDnsActive();
                         String pd = lp.getPrivateDnsServerName();
                         r.privateDnsServer = pd != null ? pd : "";
+                    }
+                    // v23:系统 DNS 服务器列表(LinkProperties 公开 API)
+                    StringBuilder dsb = new StringBuilder();
+                    for (InetAddress dns : lp.getDnsServers()) {
+                        String h = dns.getHostAddress();
+                        if (h == null || h.length() == 0) continue;
+                        if (dsb.length() > 0) dsb.append(",");
+                        dsb.append(h);
+                    }
+                    r.dnsServers = dsb.toString();
+                    // v23:本地地址 CGNAT(100.64/10)识别,仅解释信号
+                    for (LinkAddress la : lp.getLinkAddresses()) {
+                        InetAddress a = la.getAddress();
+                        if (a != null && isCgnat(a.getHostAddress())) {
+                            r.cgnatLocal = true;
+                        }
                     }
                 }
             }
@@ -1075,7 +1113,20 @@ public final class RegionChecker {
                 }
             }
         };
-        Runnable[] tasks = {tA, tB, tC, tV4, tV6, tMuse, tDns};
+        // v23 UDP 出口(STUN):QUIC/HTTP3 走 UDP,分流代理可能
+        // TCP/UDP 出口不同。纯 Java DatagramSocket,无新增权限。
+        // UDP 被封/超时只记未知不拦截(正向不一致证据才黄灯)。
+        Runnable tUdp = new Runnable() {
+            @Override public void run() {
+                r.udpChecked = true;
+                String ip = stunUdpExit();
+                if (ip.length() > 0) {
+                    r.udpIp = ip;
+                    r.udpOk = true;
+                }
+            }
+        };
+        Runnable[] tasks = {tA, tB, tC, tV4, tV6, tMuse, tDns, tUdp};
         List<Future<?>> futures = new ArrayList<Future<?>>();
         for (Runnable task : tasks) {
             futures.add(CHECK_POOL.submit(task));
@@ -1321,6 +1372,144 @@ public final class RegionChecker {
             }
         }
 
+        // ---- v23 出口一致性:DNS 解析器 / UDP / CGNAT / 漫游 ----
+        r.strictMode = prefs(ctx).getBoolean(KEY_STRICT, false);
+        if (r.cgnatLocal) {
+            r.notes.add("本地地址在 CGNAT 段(运营商级 NAT),"
+                    + "城市/ASN 以公网出口为准,仅解释信号");
+        }
+        if (r.ipOk && (isNonPublic(r.ip)
+                || (r.ipv4.length() > 0 && isNonPublic(r.ipv4)))) {
+            r.exitNonPublic = true;
+            r.notes.add("出口地址为非公网地址(CGNAT/私有/保留段),"
+                    + "地理定位不可靠");
+        }
+        // DNS 解析器:私有/CGNAT=隧道或内网解析;知名 anycast
+        // (8.8.8.8/1.1.1.1 等)国家定位无意义,只提示不判;
+        // 其余公网解析器查国家/ASN:在不支持地区=分流嫌疑黄灯,
+        // 在另一支持国家=提示(严格模式拦截)。ECS/NSID 无公开
+        // API 且 Private DNS 下原始查询不代表实际解析,不做。
+        if (r.dnsServers.length() > 0 && r.countryCode.length() == 2) {
+            String probeDns = "";
+            boolean anycastDns = false, internalDns = false;
+            for (String dns : r.dnsServers.split(",")) {
+                if (isNonPublic(dns)) internalDns = true;
+                else if (isKnownAnycastDns(dns)) anycastDns = true;
+                else if (probeDns.length() == 0) probeDns = dns;
+            }
+            if (probeDns.length() == 0) {
+                r.notes.add("DNS 解析器:" + r.dnsServers
+                        + (internalDns ? "(内网/隧道解析)"
+                                : anycastDns ? "(公共 anycast,国家不判)"
+                                        : ""));
+            } else {
+                long remDns = deadline - SystemClock.elapsedRealtime();
+                if (remDns > 1500) {
+                    try {
+                        JSONObject j = new JSONObject(fetch(
+                                "https://ipwho.is/" + probeDns,
+                                (int) Math.min(6000L, remDns), bag).body);
+                        if (j.optBoolean("success", false)) {
+                            r.dnsServerCountry = validCountryCode(
+                                    j.optString("country_code", ""));
+                            JSONObject conn = j.optJSONObject("connection");
+                            long dn = conn != null
+                                    ? conn.optLong("asn", 0) : 0;
+                            r.dnsServerAsn = dn > 0 ? "AS" + dn : "";
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (r.dnsServerCountry.length() == 2
+                        && !r.dnsServerCountry.equals(
+                                r.countryCode.toUpperCase(Locale.US))
+                        && !(r.dnsServerAsn.length() > 0
+                                && r.dnsServerAsn.equals(r.asn))) {
+                    if (isUnsupportedColo(r.dnsServerCountry)) {
+                        r.dnsBlock = true;
+                        r.notes.add("DNS 解析器 " + probeDns + " 位于"
+                                + r.dnsServerCountry
+                                + "(不支持地区),与出口 "
+                                + r.countryCode + " 不一致,疑似 DNS 分流");
+                    } else {
+                        r.dnsMismatch = true;
+                        r.notes.add("DNS 解析器 " + probeDns + " 位于"
+                                + r.dnsServerCountry + ",与出口 "
+                                + r.countryCode + " 不一致"
+                                + (r.strictMode ? ",严格模式拦截"
+                                        : ",仅提示"));
+                    }
+                } else if (r.dnsServerCountry.length() == 2) {
+                    r.notes.add("DNS 解析器与出口同国("
+                            + r.dnsServerCountry + ")");
+                } else {
+                    r.notes.add("DNS 解析器 " + probeDns
+                            + " 国家未取到,仅提示");
+                }
+            }
+        }
+        // UDP 出口国家:与 TCP 主出口比对,确认不一致才黄灯
+        if (r.udpOk && r.countryCode.length() == 2) {
+            if (r.udpIp.equals(r.ip) || r.udpIp.equals(r.ipv4)) {
+                r.notes.add("UDP 出口与 TCP 出口一致("
+                        + maskIp(r.udpIp) + ")");
+            } else {
+                long remUdp = deadline - SystemClock.elapsedRealtime();
+                if (remUdp > 1500) {
+                    try {
+                        JSONObject j = new JSONObject(fetch(
+                                "https://ipwho.is/" + r.udpIp,
+                                (int) Math.min(6000L, remUdp), bag).body);
+                        if (j.optBoolean("success", false)) {
+                            r.udpCountry = validCountryCode(
+                                    j.optString("country_code", ""));
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (r.udpCountry.length() == 2
+                        && !r.udpCountry.equals(
+                                r.countryCode.toUpperCase(Locale.US))) {
+                    r.udpMismatch = true;
+                    r.notes.add("UDP 出口 " + maskIp(r.udpIp) + " 位于"
+                            + r.udpCountry + ",与 TCP 出口 "
+                            + r.countryCode
+                            + " 不一致,疑似 UDP/QUIC 分流");
+                } else if (r.udpCountry.length() == 2) {
+                    r.notes.add("UDP 出口与 TCP 出口同国("
+                            + r.udpCountry + ",地址不同属 NAT 池常见)");
+                } else {
+                    r.notes.add("UDP 出口 " + maskIp(r.udpIp)
+                            + " 国家未取到,仅提示");
+                }
+            }
+        } else if (r.udpChecked) {
+            r.notes.add("UDP 出口未取到(STUN 超时/UDP 受限,仅提示)");
+        }
+        // IPv6 前缀级:临时地址轮换只比 /64 前缀,不因地址变化报警
+        if (r.ipv6.length() > 0) {
+            r.ipv6Prefix = ipv6Prefix64(r.ipv6);
+            SharedPreferences pp = prefs(ctx);
+            String prevAddr = pp.getString(KEY_IPV6_ADDR, "");
+            String prevPrefix = pp.getString(KEY_IPV6_PREFIX, "");
+            if (r.ipv6Prefix.length() > 0 && prevPrefix.length() > 0
+                    && !prevAddr.equals(r.ipv6)) {
+                r.notes.add(r.ipv6Prefix.equals(prevPrefix)
+                        ? "IPv6 地址变化但 /64 前缀一致(临时地址轮换)"
+                        : "IPv6 /64 前缀已变化(国家一致性仍按上方判定)");
+            }
+        }
+        // 漫游 Home Routing:出口回 SIM 母国属常见,不放松锁定/
+        // 跳变判定,只解释 SIM/漫游地与出口不一致
+        if (r.roaming == 1 && r.simCountry.length() > 0
+                && r.simCountry.equalsIgnoreCase(r.countryCode)
+                && r.simMcc.length() > 0 && r.networkMcc.length() > 0
+                && !r.simMcc.equals(r.networkMcc)) {
+            r.homeRouting = true;
+            r.notes.add("漫游中出口回 SIM 母国(" + r.simCountry
+                    + "),疑似 Home Routing,以出口国家为准");
+        }
+
         // v18 RIPEstat BGP 核验:出口 IP 的实际宣告 ASN 与情报源 ASN
         // 是否一致。结果按 IP 缓存 6 小时,减少第三方查询。
         if (r.ipOk && r.ip.length() > 0) {
@@ -1504,7 +1693,7 @@ public final class RegionChecker {
         }
         applyJumpLogic(ctx, r, curCode);
         boolean warnBlock = r.strictMode && (r.hostingSuspect
-                || r.cityDisagree || r.offlineUnknown
+                || r.cityDisagree || r.offlineUnknown || r.dnsMismatch
                 || (!r.travelMode && (r.tzMismatch || r.simMismatch)));
         if (warnBlock) r.notes.add("严格模式:环境警告按黄灯拦截");
 
@@ -1580,6 +1769,7 @@ public final class RegionChecker {
                 && !v6Mismatch && !v4Mismatch[0]
                 && !v6GeoFail[0] && !r.jumpHold && !warnBlock
                 && !r.vpnDown && !r.domainBlock && !r.mutationBlock
+                && !r.dnsBlock && !r.udpMismatch && !r.exitNonPublic
                 && (!r.dnsChecked || r.dnsOk)) {
             r.state = STATE_GREEN;
         } else {
@@ -1589,6 +1779,160 @@ public final class RegionChecker {
             }
         }
         return r;
+    }
+
+    // ---- v23 出口一致性辅助 ----
+    private static int[] parseV4(String ip) {
+        if (ip == null) return null;
+        String[] parts = ip.trim().split("\\.");
+        if (parts.length != 4) return null;
+        int[] o = new int[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                o[i] = Integer.parseInt(parts[i]);
+                if (o[i] < 0 || o[i] > 255) return null;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+        return o;
+    }
+
+    private static boolean isCgnat(String ip) {
+        int[] o = parseV4(ip);
+        return o != null && o[0] == 100 && o[1] >= 64 && o[1] <= 127;
+    }
+
+    /** 私有/CGNAT/链路本地/保留/基准测试段,非公网出口。 */
+    private static boolean isNonPublic(String ip) {
+        if (ip == null || ip.length() == 0) return true;
+        String v = ip.trim().toLowerCase(Locale.US);
+        if (v.contains(":")) {
+            return v.equals("::1") || v.startsWith("fe8")
+                    || v.startsWith("fe9") || v.startsWith("fea")
+                    || v.startsWith("feb") || v.startsWith("fc")
+                    || v.startsWith("fd") || v.startsWith("2001:db8")
+                    || v.startsWith("ff");
+        }
+        int[] o = parseV4(v);
+        if (o == null) return true;
+        return o[0] == 10 || o[0] == 127 || o[0] == 0
+                || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || (o[0] == 192 && o[1] == 0)
+                || o[0] >= 224;
+    }
+
+    private static boolean isKnownAnycastDns(String ip) {
+        return "8.8.8.8".equals(ip) || "8.8.4.4".equals(ip)
+                || "1.1.1.1".equals(ip) || "1.0.0.1".equals(ip)
+                || "9.9.9.9".equals(ip) || "149.112.112.112".equals(ip)
+                || "208.67.222.222".equals(ip)
+                || "208.67.220.220".equals(ip)
+                || "94.140.14.14".equals(ip) || "94.140.15.15".equals(ip)
+                || "2606:4700:4700::1111".equals(ip)
+                || "2606:4700:4700::1001".equals(ip)
+                || "2001:4860:4860::8888".equals(ip)
+                || "2001:4860:4860::8844".equals(ip);
+    }
+
+    private static String ipv6Prefix64(String ip) {
+        try {
+            byte[] b = InetAddress.getByName(ip).getAddress();
+            if (b.length != 16) return "";
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 8; i += 2) {
+                if (sb.length() > 0) sb.append(":");
+                sb.append(Integer.toHexString(
+                        ((b[i] & 0xff) << 8) | (b[i + 1] & 0xff)));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** STUN Binding 请求取 UDP 出口 IP;失败返回空(不拦截)。 */
+    private static String stunUdpExit() {
+        String[][] servers = {
+                {"stun.cloudflare.com", "3478"},
+                {"stun.l.google.com", "19302"}};
+        for (String[] srv : servers) {
+            DatagramSocket sock = null;
+            try {
+                byte[] tid = new byte[12];
+                new SecureRandom().nextBytes(tid);
+                byte[] req = new byte[20];
+                req[0] = 0; req[1] = 1; // Binding Request
+                req[2] = 0; req[3] = 0; // length
+                req[4] = 0x21; req[5] = 0x12;
+                req[6] = (byte) 0xA4; req[7] = 0x42;
+                System.arraycopy(tid, 0, req, 8, 12);
+                InetAddress addr = InetAddress.getByName(srv[0]);
+                int port = Integer.parseInt(srv[1]);
+                sock = new DatagramSocket();
+                sock.setSoTimeout(2500);
+                sock.send(new DatagramPacket(req, req.length,
+                        addr, port));
+                byte[] buf = new byte[512];
+                DatagramPacket resp = new DatagramPacket(buf, buf.length);
+                sock.receive(resp);
+                int len = resp.getLength();
+                if (len < 20 || buf[0] != 1 || buf[1] != 1) continue;
+                int msgLen = ((buf[2] & 0xff) << 8) | (buf[3] & 0xff);
+                int end = Math.min(len, 20 + msgLen);
+                int off = 20;
+                String mapped = "";
+                while (off + 4 <= end) {
+                    int type = ((buf[off] & 0xff) << 8)
+                            | (buf[off + 1] & 0xff);
+                    int alen = ((buf[off + 2] & 0xff) << 8)
+                            | (buf[off + 3] & 0xff);
+                    int v = off + 4;
+                    if (v + alen > end) break;
+                    if ((type == 0x0020 || type == 0x0001)
+                            && alen >= 8) {
+                        int family = buf[v + 1] & 0xff;
+                        boolean xor = type == 0x0020;
+                        if (family == 1 && alen >= 8) {
+                            int[] o = new int[4];
+                            for (int i = 0; i < 4; i++) {
+                                int b = buf[v + 4 + i] & 0xff;
+                                if (xor) b ^= req[4 + i] & 0xff;
+                                o[i] = b;
+                            }
+                            mapped = o[0] + "." + o[1] + "."
+                                    + o[2] + "." + o[3];
+                        } else if (family == 2 && alen >= 20) {
+                            byte[] raw = new byte[16];
+                            for (int i = 0; i < 16; i++) {
+                                int b = buf[v + 4 + i] & 0xff;
+                                if (xor) {
+                                    int k = i < 4 ? req[4 + i] & 0xff
+                                            : tid[i - 4] & 0xff;
+                                    b ^= k;
+                                }
+                                raw[i] = (byte) b;
+                            }
+                            mapped = InetAddress.getByAddress(raw)
+                                    .getHostAddress();
+                        }
+                        if (type == 0x0020 && mapped.length() > 0) {
+                            return mapped;
+                        }
+                    }
+                    off = v + ((alen + 3) & ~3);
+                }
+                if (mapped.length() > 0) return mapped;
+            } catch (Exception ignored) {
+            } finally {
+                if (sock != null) sock.close();
+            }
+        }
+        return "";
     }
 
     /** 国家跳变:1h 内 ≥2 个国家→hold;连续 2 次(间隔≥1 分钟)一致恢复。 */
@@ -2075,6 +2419,11 @@ public final class RegionChecker {
                 .putString(KEY_CONN_TYPE, r.connType.length() > 0
                         ? r.connType
                         : p.getString(KEY_CONN_TYPE, ""))
+                .putString(KEY_IPV6_ADDR, r.ipv6.length() > 0
+                        ? r.ipv6 : p.getString(KEY_IPV6_ADDR, ""))
+                .putString(KEY_IPV6_PREFIX, r.ipv6Prefix.length() > 0
+                        ? r.ipv6Prefix
+                        : p.getString(KEY_IPV6_PREFIX, ""))
                 .apply();
         return old;
     }

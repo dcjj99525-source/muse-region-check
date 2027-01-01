@@ -2028,6 +2028,20 @@ public class MainActivity extends Activity {
             sb.append("🟡 IP 类型突变:").append(r.prevConnType)
                     .append("→").append(r.connType).append("\n");
         }
+        // v23 出口一致性
+        sb.append(r.dnsBlock ? "🟡 DNS 解析器:位于不支持地区(拦截)\n"
+                : r.dnsMismatch ? "🟡 DNS 解析器:与出口不同国(仅提示)\n"
+                : "🟢 DNS 解析器:" + (r.dnsServers.length() > 0
+                        ? r.dnsServers : "未知") + "\n");
+        sb.append(r.udpMismatch ? "🟡 UDP 出口:与 TCP 不同国(拦截)\n"
+                : r.udpOk ? "🟢 UDP 出口:" + r.udpIp + "\n"
+                : "🟡 UDP 出口:未取到(STUN 超时,仅提示)\n");
+        if (r.cgnatLocal) sb.append("🟡 本地网络:CGNAT(运营商级 NAT)\n");
+        if (r.homeRouting) sb.append("🟡 漫游路由:疑似 Home Routing 回母国\n");
+        if (r.ipv6Prefix.length() > 0) {
+            sb.append("IPv6 /64 前缀:").append(r.ipv6Prefix)
+                    .append("::*\n");
+        }
         sb.append(r.roaming == 1 ? "🟡 移动网络:漫游中(跳变放宽)\n"
                 : r.roaming == 0 ? "🟢 移动网络:未漫游\n"
                 : "🟡 移动网络:漫游状态未知\n");
@@ -2341,6 +2355,25 @@ public class MainActivity extends Activity {
                 : r.dnsOk ? new CheckItem(0, "DNS 解析 muse.ai:成功",
                         ACT_NONE)
                 : new CheckItem(2, "DNS 解析 muse.ai:失败", ACT_REPAIR));
+        // 6b v23 DNS 解析器 / UDP 出口一致性
+        items.add(new CheckItem(r.dnsBlock ? 2 : r.dnsMismatch ? 1 : 0,
+                "DNS 解析器:" + (r.dnsServers.length() > 0
+                        ? r.dnsServers : "未知")
+                        + (r.dnsBlock ? "(不支持地区,拦截)"
+                                : r.dnsMismatch ? "(与出口不同国,仅提示)"
+                                        : ""), ACT_NONE));
+        items.add(new CheckItem(r.udpMismatch ? 2 : r.udpOk ? 0 : 1,
+                "UDP 出口(STUN):" + (r.udpOk ? r.udpIp
+                        : "未取到,UDP 受限仅提示")
+                        + (r.udpMismatch ? "(与 TCP 不同国,拦截)" : ""),
+                ACT_NONE));
+        if (r.cgnatLocal || r.homeRouting) {
+            items.add(new CheckItem(1,
+                    (r.cgnatLocal ? "本地 CGNAT(运营商级 NAT) " : "")
+                            + (r.homeRouting
+                                    ? "漫游疑似 Home Routing 回母国" : ""),
+                    ACT_NONE));
+        }
         // 7 跳变
         items.add(r.jumpHold
                 ? new CheckItem(2, "国家跳变拦截中(24h 跳变 "

@@ -2,6 +2,17 @@
 
 > 纯自用小垃圾，个人自用小工具。功能是区域检测/拦截提醒，无绕过地区限制功能。
 
+## v23 出口一致性增量（Grok 建议筛选采纳）
+
+- DNS 解析器核对：读系统 DNS 服务器列表（LinkProperties）。内网/隧道解析（私有/CGNAT 段）与知名公共 anycast（8.8.8.8、1.1.1.1 等，国家定位无意义）只提示；其余公网解析器查国家/ASN——位于不支持地区（CN/HK/MO）且与出口不同国/不同 ASN 时黄灯拦截（疑似 DNS 分流，含国内公共 DNS），位于另一支持国家只提示、严格模式拦截。ECS/NSID 无公开 API，Private DNS 下原始 UDP 查询不代表实际解析路径，不做。
+- UDP 出口核对：纯 Java STUN（Cloudflare/Google）取 UDP 出口 IP，与 TCP 主出口比国家；确认不同国黄灯拦截（疑似 UDP/QUIC 分流），同国不同地址（NAT 池）只提示，STUN 超时/UDP 受限只记未知不拦截。QUIC/HTTP3 无纯 Java 客户端，STUN 为 UDP 路径代理信号。STUN 服务器会看到 UDP 出口 IP。
+- CGNAT 识别：本地地址在 100.64/10 记运营商级 NAT（仅解释信号，不豁免任何判定）；出口本身为非公网地址（CGNAT/私有/保留段）黄灯拦截，地理定位不可靠。
+- 漫游 Home Routing：漫游中出口回 SIM 母国且网络 MCC 与 SIM MCC 不同，标注疑似 Home Routing、以出口国家为准；不放松国家锁定/跳变判定。
+- IPv6 前缀级一致性：记录出口 IPv6 的 /64 前缀，地址变化但前缀一致标注临时地址轮换，前缀变化只提示，国家一致性判定不变。
+- AI 账号一致性（ASN 锁定/跳变/类型突变/colo/时区/SIM/语言）与 anycast 落点（cf-ray colo）此前已实现；降噪一律不把红/黄变绿，fail-closed 不放松。轻量探测不含 DNS/UDP，全量检测（5 分钟/打开前复检）才跑。
+
+无新增权限（仍 8 个），targetSdk 34、minSdk 26、包名与签名不变，同签名覆盖升级。
+
 ## v22 HyperOS 保活增量（Grok 建议筛选采纳）
 
 - 保活自检闭环：保活清单与一键自检新增待机分桶（UsageStatsManager 查自己，无需使用情况权限；RARE 黄、RESTRICTED 红并给改善引导）与上次进程退出原因（ApplicationExitInfo，API 30+；24 小时内被杀/强停/崩溃标红，按原因给建议，如强停须手动打开、被清理查三件套）；常驻运行时长显示（配额感知）。
