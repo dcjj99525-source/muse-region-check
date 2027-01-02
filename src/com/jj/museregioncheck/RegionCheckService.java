@@ -411,7 +411,7 @@ public class RegionCheckService extends Service {
                 });
     }
 
-    /** v15 模式切换后刷新常驻通知(显示仅监测标注)。 */
+    /** v15 模式切换后刷新常驻通知(显示不提醒标注)。 */
     public static void refreshResident(Context ctx) {
         RegionCheckService s = instance;
         if (s != null && s.running) {
@@ -423,7 +423,7 @@ public class RegionCheckService extends Service {
 
     private void updateResident(String text) {
         if (NetAccess.monitorOnly(this)) {
-            text = text + "\n🔕 Muse 联网已关，仅监测不提醒";
+            text = text + "\n🔕 Muse 联网已关,不提醒(拦截/强停照常)";
         }
         if (fastMode) {
             text = text + "\n⚡ 前台加密监测中(30 秒轻量探测,5 分钟全量)";

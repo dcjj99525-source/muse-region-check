@@ -38,11 +38,12 @@ public class MuseAccessibilityService extends AccessibilityService {
      */
     public static boolean ejectForegroundTarget(
             android.content.Context ctx, Collection<String> pkgs) {
-        if (NetAccess.monitorOnly(ctx)) return false; // v15 仅监测
+        // v24:标记联网全关也照常弹回拦截,只抑制警告页弹窗
         MuseAccessibilityService s = instance;
         if (s == null) return false;
         if (!pkgs.contains(s.lastForegroundPkg)) return false;
         s.performGlobalAction(GLOBAL_ACTION_HOME);
+        if (NetAccess.monitorOnly(ctx)) return true; // 不弹警告页
         Intent intent = new Intent(ctx, MainActivity.class);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -108,15 +109,8 @@ public class MuseAccessibilityService extends AccessibilityService {
         boolean newlyForeground = !pkg.equals(prevPkg);
         RegionCheckService.setTargetForeground(true);
 
-        // v15 仅监测模式(Muse 联网全关,手动标记):不拦截/不弹
-        // 警告页/不强停,只继续检测记录;打开 Muse 本身无联网,
-        // 不会产生异常登录。切回提醒模式后恢复拦截。
-        if (NetAccess.monitorOnly(this)) {
-            if (newlyForeground) {
-                RegionChecker.asyncFreshCheck(this, null);
-            }
-            return;
-        }
+        // v24:标记 Muse 联网全关也照常拦截/强停(fail-closed
+        // 不放松),不提醒模式只在 block() 里抑制通知/警告页。
 
         boolean stale = RegionChecker.isStale(this);
         int state = RegionChecker.currentState(this);
@@ -134,10 +128,12 @@ public class MuseAccessibilityService extends AccessibilityService {
                     RegionChecker.prefs(this).edit().putLong(
                             RegionChecker.KEY_SOFT_RELEASE_NOTIFIED,
                             lastCheck).apply();
-                    Notifications.info(this,
-                            "状态过期超 30 分钟，软过期放行",
-                            "重检一直无结果,按软过期设置先放行并继续"
-                                    + "重检;结论变非绿将立即拦截。");
+                    if (!NetAccess.monitorOnly(this)) {
+                        Notifications.info(this,
+                                "状态过期超 30 分钟，软过期放行",
+                                "重检一直无结果,按软过期设置先放行并继续"
+                                        + "重检;结论变非绿将立即拦截。");
+                    }
                 }
             }
             if (!newlyForeground) return; // 内部切页,不重复复检
@@ -202,6 +198,8 @@ public class MuseAccessibilityService extends AccessibilityService {
         TargetStopper.stopOneAfterBlock(this, pkg);
         if (repeat) return;
         RegionChecker.recordBlock(this, trigger, pkg);
+        // v24 不提醒模式:拦截/强停已执行,只抑制通知与警告页
+        if (NetAccess.monitorOnly(this)) return;
         Notifications.alert(this, title, text);
         Intent intent = new Intent(this, MainActivity.class);
         intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK

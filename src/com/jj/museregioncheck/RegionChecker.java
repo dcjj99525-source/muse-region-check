@@ -120,7 +120,8 @@ public final class RegionChecker {
             "cache_guide_done";
     public static final String KEY_CACHE_GUIDE_DIALOG_DONE =
             "cache_guide_dialog_done";
-    // v15 Muse 联网全关时仅监测(默认开)+ 手动标记联网全关
+    // v15 Muse 联网全关时不提醒(默认开)+ 手动标记联网全关;
+    // v24 起只抑制提醒,拦截/强停照常(键名不变,兼容旧备份)
     // (无公开 API 可读其他应用联网开关,只能手动标记,见 NetAccess)
     public static final String KEY_MONITOR_ONLY_WHEN_OFF =
             "monitor_only_when_off";
@@ -754,7 +755,8 @@ public final class RegionChecker {
     private static void handleTransition(Context ctx, int oldState, Result r,
                                          boolean hadState) {
         if (!hadState) return;
-        // v15 仅监测模式(Muse 联网全关):只记录,不发任何提醒通知
+        // v24 不提醒模式(Muse 联网全关):只抑制状态过渡提醒通知;
+        // 拦截/强停由无障碍与 TargetStopper 照常执行,不查此状态
         if (NetAccess.monitorOnly(ctx)) return;
         if (r.lockDeviation && !r.prevLockDev) {
             Notifications.alert(ctx,

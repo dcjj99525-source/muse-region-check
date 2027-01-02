@@ -90,9 +90,7 @@ public final class TargetStopper {
             return;
         }
         if (!enabled(ctx)) return;
-        // v15 仅监测模式:不强停,且不置已执行标记,
-        // 切回提醒模式时本轮异常仍会触发强停
-        if (NetAccess.monitorOnly(ctx)) return;
+        // v24:标记联网全关也照常强停,只抑制强停通知
         // 是否补停由 stopAll 的 5 分钟退避时间戳决定
         String reason = r.state == RegionChecker.STATE_RED
                 ? "红灯:不支持区域/偏离锁定国家"
@@ -107,7 +105,6 @@ public final class TargetStopper {
      */
     public static void stopOneAfterBlock(Context ctx, String pkg) {
         if (!enabled(ctx)) return;
-        if (NetAccess.monitorOnly(ctx)) return; // v15 仅监测不强停
         scheduleKill(ctx, pkg);
         RegionChecker.recordBlock(ctx,
                 "状态异常强停:已发出停止指令(killBackgroundProcesses)",
@@ -117,7 +114,6 @@ public final class TargetStopper {
     /** 开关刚开启且当前已是异常状态时,立即执行一次。 */
     public static void stopNowIfAbnormal(Context ctx) {
         if (!enabled(ctx)) return;
-        if (NetAccess.monitorOnly(ctx)) return; // v15 仅监测不强停
         if (RegionChecker.effectiveState(ctx)
                 == RegionChecker.STATE_GREEN) {
             return;
@@ -294,7 +290,7 @@ public final class TargetStopper {
                             + (ejected ? ",前台已弹回桌面" : "") + ")",
                     pkg);
         }
-        if (notify && firstAttempt) {
+        if (notify && firstAttempt && !NetAccess.monitorOnly(app)) {
             Notifications.alertWithAppDetails(app,
                     "状态异常，已停止 " + names + " 应用",
                     reason + "。已杀其后台进程(非系统级强行停止,"

@@ -146,8 +146,8 @@ public final class CacheGuide {
             return;
         }
         if (!enabled(app)) return;
-        // v15 仅监测模式:不提醒清缓存,不置标记,
-        // 切回提醒模式时本轮异常仍会提醒
+        // v24 不提醒模式:不提醒清缓存(提醒类),不置标记,
+        // 切回提醒模式时本轮异常仍会提醒;拦截/强停照常
         if (NetAccess.monitorOnly(app)) return;
         if (RegionChecker.prefs(app).getBoolean(
                 RegionChecker.KEY_CACHE_GUIDE_DONE, false)) {
@@ -198,7 +198,7 @@ public final class CacheGuide {
      */
     public static boolean shouldShowWarningDialog(Context ctx) {
         if (!enabled(ctx)) return false;
-        if (NetAccess.monitorOnly(ctx)) return false; // v15 仅监测
+        if (NetAccess.monitorOnly(ctx)) return false; // v24 不提醒:不弹清缓存弹窗
         if (RegionChecker.prefs(ctx).getBoolean(
                 RegionChecker.KEY_CACHE_GUIDE_DIALOG_DONE, false)) {
             return false;

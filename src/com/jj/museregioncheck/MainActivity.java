@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
     private Button fastMonitorButton; // v12 前台加密监测
     private Button screenOffButton; // v13 息屏自动关闭 Muse
     private Button cacheGuideButton; // v14 异常时提醒清理缓存
-    private Button monitorOnlyButton; // v15 联网全关时仅监测开关
+    private Button monitorOnlyButton; // v15 联网全关时不提醒开关
     private Button museNetMarkButton; // v15 手动标记 Muse 联网全关
     private int openRecheckGen = 0; // v12 复检代次(超时后忽略旧回调启动)
     private RegionChecker.Result lastResult;
@@ -224,16 +224,8 @@ public class MainActivity extends Activity {
         openButton = addButton(root, "打开 Muse", dp(12),
                 new View.OnClickListener() {
                     @Override public void onClick(View v) {
-                        // v15 仅监测模式(Muse 联网全关,手动标记):
-                        // Muse 无联网,打开不会异常登录,直接打开
-                        if (NetAccess.monitorOnly(MainActivity.this)) {
-                            Toast.makeText(MainActivity.this,
-                                    "🔕 Muse 联网已关(手动标记),"
-                                            + "仅监测不提醒,直接打开",
-                                    Toast.LENGTH_LONG).show();
-                            openMuse();
-                            return;
-                        }
+                        // v24:标记联网全关也照常走打开前复检,
+                        // 非绿不打开;不提醒只抑制通知/弹窗
                         // v12 打开前实时复检(默认开):先全新检测,
                         // 绿灯才启动,不用缓存结论
                         if (RegionChecker.openRecheck(MainActivity.this)) {
@@ -585,18 +577,19 @@ public class MainActivity extends Activity {
                 + "的缓存/数据,只能引导你去 Muse 应用信息页手动点"
                 + "「存储和缓存 → 清除缓存」;清缓存通常保留登录,"
                 + "「清除存储空间/清除数据」会掉登录,不要点。\n"
-                + "联网全关仅监测:系统不开放读取其他应用联网开关的"
+                + "联网全关不提醒:系统不开放读取其他应用联网开关的"
                 + "接口,本应用无法自动知道 Muse 的移动数据/WiFi "
                 + "是否已关,只能靠你手动标记。在系统里关掉 Muse "
-                + "全部联网后点「标记 Muse 联网已全部关闭」,进入"
-                + "仅监测(只检测记录,不提醒/不拦截/不强停);重新"
+                + "全部联网后点「标记 Muse 联网已全部关闭」:标记后"
+                + "只是不提醒(不发异常通知/不弹警告页/不提醒清缓存),"
+                + "检测记录照常,黄/红拦截打开与异常强停照常;重新"
                 + "打开任意一个联网权限后务必点回「有任意开启」,"
-                + "否则会漏提醒。息屏自动关闭不受此模式影响。");
+                + "恢复提醒,否则会漏提醒。息屏自动关闭照常。");
         note.setTextSize(13);
         note.setTextColor(C_MUTED);
         note.setLineSpacing(0, 1.45f);
         note.setPadding(0, dp(4), 0, 0);
-        collapsible(root, "使用说明", "拦截规则 / 保活 / 缓存 / 仅监测",
+        collapsible(root, "使用说明", "拦截规则 / 保活 / 缓存 / 联网全关不提醒",
                 "ui_note_expanded", false).addView(note);
 
         // v16 日志收纳:默认收起,只露标题+条数+最新一条,展开限高滚动
@@ -1246,12 +1239,12 @@ public class MainActivity extends Activity {
                 .show();
     }
 
-    // ---------- v15 联网全关仅监测 + 手动标记(无 API 可自动读) ----------
+    // ---------- v15 联网全关不提醒 + 手动标记(无 API 可自动读) ----------
     private void refreshMonitorOnlyButtons() {
         if (monitorOnlyButton != null) {
             monitorOnlyButton.setText(NetAccess.enabled(this)
-                    ? "联网全关时仅监测:开（默认,全关只记录不提醒）"
-                    : "联网全关时仅监测:关（全关也照常提醒拦截）");
+                    ? "联网全关时不提醒:开（默认,全关不发提醒,拦截/强停照常）"
+                    : "联网全关时不提醒:关（全关也照常提醒,拦截/强停照常）");
         }
         if (museNetMarkButton != null) {
             museNetMarkButton.setText(NetAccess.manualAllOff(this)
@@ -1266,14 +1259,15 @@ public class MainActivity extends Activity {
             refreshMonitorOnlyButtons();
             refreshOpenMode();
             Toast.makeText(this,
-                    "已开启:标记 Muse 联网全关后仅监测不提醒",
+                    "已开启:标记 Muse 联网全关后不提醒,拦截/强停照常",
                     Toast.LENGTH_LONG).show();
             return;
         }
         new AlertDialog.Builder(this)
-                .setTitle("关闭「联网全关时仅监测」?")
+                .setTitle("关闭「联网全关时不提醒」?")
                 .setMessage("关闭后即使 Muse 联网全关,区域异常也"
-                        + "照常通知/拦截/强停。确定关闭?")
+                        + "照常通知;拦截/强停一直照常,不受此开关"
+                        + "影响。确定关闭?")
                 .setPositiveButton("确定关闭",
                         new DialogInterface.OnClickListener() {
                             @Override
@@ -1295,8 +1289,8 @@ public class MainActivity extends Activity {
             refreshMonitorOnlyButtons();
             refreshOpenMode();
             Toast.makeText(this,
-                    "已标记:Muse 联网有任意开启,恢复提醒拦截,"
-                            + "正在实时复检",
+                    "已标记:Muse 联网有任意开启,恢复提醒"
+                            + "(拦截/强停一直照常),正在实时复检",
                     Toast.LENGTH_LONG).show();
             startCheck();
             return;
@@ -1306,11 +1300,11 @@ public class MainActivity extends Activity {
                 .setMessage("请先确认已在系统设置里关掉 Muse 的"
                         + "移动数据和 WiFi 联网(两个都关)。\n"
                         + "本应用无接口自动读取该状态,这是手动标记:"
-                        + "标记后进入仅监测,只检测记录,不提醒/"
-                        + "不拦截/不强停。\n"
+                        + "标记后只是不提醒(不发异常通知/不弹警告页),"
+                        + "检测记录照常,黄/红一样拦截打开、一样强停。\n"
                         + "之后只要重新打开任意一个联网权限,务必"
-                        + "回来点回「有任意开启」,否则区域异常会"
-                        + "漏提醒。")
+                        + "回来点回「有任意开启」恢复提醒,否则区域"
+                        + "异常会漏提醒。")
                 .setPositiveButton("已全部关闭,标记",
                         new DialogInterface.OnClickListener() {
                             @Override
@@ -1323,11 +1317,12 @@ public class MainActivity extends Activity {
                                 Toast.makeText(MainActivity.this,
                                         NetAccess.enabled(
                                                 MainActivity.this)
-                                                ? "🔕 已进入仅监测:"
-                                                        + "只记录不提醒"
+                                                ? "🔕 已标记全关:不提醒,"
+                                                        + "拦截/强停照常"
                                                 : "已标记全关,但"
-                                                        + "「仅监测」开关"
-                                                        + "是关的,仍会提醒",
+                                                        + "「不提醒」开关"
+                                                        + "是关的,仍会提醒"
+                                                        + "(拦截/强停照常)",
                                         Toast.LENGTH_LONG).show();
                             }
                         })
@@ -2098,10 +2093,9 @@ public class MainActivity extends Activity {
             openButton.setEnabled(false);
         }
         if (NetAccess.monitorOnly(this)) {
-            // v15 仅监测:显示模式,打开按钮可用(Muse 无联网)
-            statusView.setText("🔕 Muse 联网已关，仅监测不提醒\n"
+            // v24 不提醒:只标注模式,打开按钮仍按红黄绿启停
+            statusView.setText("🔕 Muse 联网已关,不提醒(拦截/强停照常)\n"
                     + r.stateText());
-            openButton.setEnabled(true);
         } else {
             statusView.setText(r.stateText());
         }
@@ -2217,7 +2211,7 @@ public class MainActivity extends Activity {
                     : (r.connType.length() > 0 ? r.connType : "未知"));
             metricChecked.setText(new SimpleDateFormat("HH:mm:ss",
                     Locale.CHINA).format(new Date(r.checkedAt)));
-            metricMode.setText(NetAccess.monitorOnly(this) ? "仅监测"
+            metricMode.setText(NetAccess.monitorOnly(this) ? "不提醒"
                     : r.travelMode ? "差旅模式" : "正常监测");
         }
         checklistView.setText(checklistText(r));
@@ -2579,10 +2573,11 @@ public class MainActivity extends Activity {
                         ACT_NONE));
         items.add(new CheckItem(
                 NetAccess.monitorOnly(this) ? 1 : 0,
-                "联网全关仅监测:" + (NetAccess.enabled(this)
+                "联网全关不提醒:" + (NetAccess.enabled(this)
                         ? "开" : "关") + ";" + NetAccess.modeText(this)
                         + "(判定来源:手动标记,系统无接口自动读取"
-                        + "其他应用联网开关;标记与实际不符会漏提醒)",
+                        + "其他应用联网开关;标记与实际不符会漏提醒,"
+                        + "但拦截/强停不受标记影响)",
                 ACT_NONE));
         if (hasWorkProfile()) {
             items.add(new CheckItem(1,
@@ -3257,7 +3252,7 @@ public class MainActivity extends Activity {
                         + "要求本检测应用走 VPN、打开方式、手动指定 Muse 应用、"
                         + "打开前实时检查、前台加密监测、"
                         + "息屏自动关闭、异常提醒清缓存、"
-                        + "联网全关仅监测及手动标记。"
+                        + "联网全关不提醒及手动标记。"
                         + "不含拦截日志或任何密钥。")
                 .setPositiveButton("保存为文件",
                         new DialogInterface.OnClickListener() {
@@ -3715,8 +3710,8 @@ public class MainActivity extends Activity {
         CacheGuide.setEnabled(this, true);
         setupDone.add("异常时提醒清理缓存:开(红/黄引导手动清)");
         NetAccess.setEnabled(this, true);
-        setupDone.add("联网全关时仅监测:开(手动标记全关后只记录"
-                + "不提醒;标记保持现状)");
+        setupDone.add("联网全关时不提醒:开(手动标记全关后不发提醒,"
+                + "拦截/强停照常;标记保持现状)");
         refreshLockText();
         refreshTargetText();
         refreshStrictButton(); refreshAsnLockButton();
